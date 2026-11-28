@@ -28,6 +28,9 @@ namespace {
     std::deque<CCPoint> g_center1, g_center2;
     constexpr char const* kNodeId = "kt-hitbox-node";
 
+    // Every object that has a hitbox is shown: hazards (spikes, saws) red, blocks / slopes blue, everything
+    // else you can touch (orbs, pads, portals, speed changers, collision blocks, coins...) green.
+    // Only decoration and triggers have no hitbox.
     enum class Kind { Skip, Hazard, Solid, Special };
     Kind kindOf(GameObject* o) {
         switch (o->m_objectType) {
@@ -37,11 +40,11 @@ namespace {
             case GameObjectType::Slope:
             case GameObjectType::Breakable: return Kind::Solid;
             case GameObjectType::Decoration:
+            case GameObjectType::EnterEffectObject: return Kind::Skip;
             case GameObjectType::Modifier:
             case GameObjectType::CollisionObject:
-            case GameObjectType::EnterEffectObject:
-            case GameObjectType::Special: return Kind::Skip;
-            default: return Kind::Special;
+            case GameObjectType::Special: return o->m_isTrigger ? Kind::Skip : Kind::Special;
+            default: return o->m_isTrigger ? Kind::Skip : Kind::Special;
         }
     }
 
@@ -459,33 +462,41 @@ namespace {
         }
     }
 
-    void drawObject(CCDrawNode* n, GameObject* o) {
+    void drawObject(CCDrawNode* n, GameObject* o, float alpha) {
         ccColor3B col;
         switch (kindOf(o)) {
-            case Kind::Hazard: col = {255, 60, 60}; break;
-            case Kind::Solid: col = {70, 130, 255}; break;
+            case Kind::Hazard: col = {255, 40, 40}; break;       // spikes, saws: red
+            case Kind::Solid: col = {40, 110, 255}; break;       // blocks, slopes: blue
             case Kind::Skip: return;
-            default: col = {80, 255, 120}; break;      // portals, pads, orbs, coins...
+            default: col = {80, 255, 120}; break;               // portals, pads, orbs, coins...: green
         }
         // Circles for round hazards, triangles for slopes, oriented boxes for rotated objects, else a rect.
         if (isCircle(o)) {
-            poly(n, shapeOf(o), col, true);
+            poly(n, shapeOf(o), col, true, alpha);
         } else if (o->m_objectType == GameObjectType::Slope) {
-            if (o->m_slopeIsHazard) col = {255, 60, 60};
-            poly(n, shapeOf(o), col, true);
+            if (o->m_slopeIsHazard) col = {255, 40, 40};
+            poly(n, shapeOf(o), col, true, alpha);
         } else if (o->m_orientedBox) {
             auto& c = o->m_orientedBox->m_corners;   // std::array<CCPoint, 4> in 2.2091
-            poly(n, std::vector<CCPoint>(c.begin(), c.end()), col, true);
+            poly(n, std::vector<CCPoint>(c.begin(), c.end()), col, true, alpha);
         } else {
-            poly(n, corners(o->getObjectRect()), col, true);
+            poly(n, corners(o->getObjectRect()), col, true, alpha);
         }
     }
 
-    void drawPlayer(CCDrawNode* n, PlayerObject* p) {
+    // Player: a square "donut" - the outer hitbox as a thick red frame (hollow), the inner hitbox blue inside.
+    void drawPlayer(CCDrawNode* n, PlayerObject* p, float alpha) {
         if (!p) return;
         auto outer = p->getObjectRect();
-        poly(n, corners(outer), {255, 215, 60}, true);
-        poly(n, corners(innerOf(outer)), {60, 220, 255}, true);
+        float bw = std::max(1.5f, Cfg::get().hitBorder * 1.6f);
+        ccColor4F none{0.f, 0.f, 0.f, 0.f};
+        ccColor4F red{1.f, 0.1f, 0.1f, alpha};
+        auto o = corners(outer);
+        n->drawPolygon(o.data(), 4, none, bw, red);
+        ccColor4F blueFill{0.1f, 0.35f, 1.f, std::clamp(Cfg::get().hitFill + 0.35f, 0.f, 1.f) * alpha};
+        ccColor4F blue{0.1f, 0.35f, 1.f, alpha};
+        auto i = corners(innerOf(outer));
+        n->drawPolygon(i.data(), 4, blueFill, std::max(0.8f, bw * 0.6f), blue);
     }
 
     // Trail = the real hitbox of every physics tick, drawn one by one (nothing smoothed or joined): at 240 TPS
@@ -495,7 +506,8 @@ namespace {
     void drawTrail(CCDrawNode* n, std::deque<TrailBox> const& t) {
         if (t.empty()) return;
         ccColor4F none{0.f, 0.f, 0.f, 0.f};
-        ccColor4F red{1.f, 0.f, 0.f, 1.f}, blue{0.f, 0.25f, 1.f, 1.f};
+        float a = std::clamp(Cfg::get().trailAlpha, 0.05f, 1.f);     // "Trail opacity" slider
+        ccColor4F red{1.f, 0.f, 0.f, a}, blue{0.f, 0.25f, 1.f, a};
         float bw = std::max(0.3f, Cfg::get().hitBorder * 0.5f);
         for (auto const& b : t) {
             auto o = corners(b.outer);
@@ -555,7 +567,7 @@ static void drawAll(PlayLayer* pl, CCDrawNode* node, Cfg const& c);
 void update(PlayLayer* pl) {
     auto& c = Cfg::get();
     static bool s_drawn = false;
-    if (!c.hitboxes && !c.hitboxTrail && !c.hitborders) {
+    if (!c.hitboxes && !c.playerHitbox && !c.hitboxTrail && !c.hitborders && !noclip::flashing()) {
         if (s_drawn && g_node) g_node->clear();     // nothing on: no work at all after the first clear
         s_drawn = false;
         return;
@@ -589,14 +601,20 @@ static void drawAll(PlayLayer* pl, CCDrawNode* node, Cfg const& c) {
         drawTrail(node, g_trail1);
         drawTrail(node, g_trail2);
     }
-    if (!c.hitboxes) return;
 
-    float x0, x1;
-    viewRange(pl, x0, x1);
-    forNear(x0, x1, [&](GameObject* obj) { drawObject(node, obj); });
-    if (c.playerHitbox) {
-        drawPlayer(node, pl->m_player1);
-        if (pl->m_gameState.m_isDualMode) drawPlayer(node, pl->m_player2);
+    // noclip: for 0.1 s after every death the hitboxes show up (slightly see-through), even when they are off
+    bool flash = noclip::flashing();
+    if (c.hitboxes || flash) {
+        float alpha = c.hitboxes ? 1.f : 0.6f;
+        float x0, x1;
+        viewRange(pl, x0, x1);
+        forNear(x0, x1, [&](GameObject* obj) { drawObject(node, obj, alpha); });
+    }
+    // the player hitbox works on its own (no need to turn on "Show hitboxes")
+    if (c.playerHitbox || flash) {
+        float alpha = c.playerHitbox ? 1.f : 0.6f;
+        drawPlayer(node, pl->m_player1, alpha);
+        if (pl->m_gameState.m_isDualMode) drawPlayer(node, pl->m_player2, alpha);
     }
 }
 

@@ -125,7 +125,12 @@ namespace {
         std::vector<Input> best;
         int bestFrame = -1;
 
-        std::vector<Input> trial;            // what is injected (macro for playback, shifted macro for counting)
+        // bot frame fix: the players' state at the start of the current step (taken once per frame)
+        struct Snap { float x = 0.f, y = 0.f, rot = 0.f; double yv = 0.0; bool ok = false; };
+        Snap snap[2];
+        int snapFrame = -1;
+
+        std::vector<Input> trial;           // what is injected (macro for playback, shifted macro for counting)
         size_t cursor = 0;
         int checkFrame = 0;
         int k = 0, dir = 0, off = 0;
@@ -143,6 +148,39 @@ namespace {
 
     // frame offset used for the current control run: the one that worked last first, then 0 / +1 / -1
     int calibShift() { return s.calibIdx == 0 ? s.bestShift : kCalib[s.calibIdx]; }
+
+    // ---------- bot frame fix ----------
+    void takeSnap(PlayerObject* p, S::Snap& o) {
+        o.ok = p != nullptr;
+        if (!p) return;
+        auto pos = p->getPosition();
+        o.x = pos.x;
+        o.y = pos.y;
+        o.rot = p->getRotation();
+        o.yv = p->m_yVelocity;
+    }
+    // a recorded input, with where its player was at the start of that step
+    Input recordedInput(int frame, bool down, bool p1) {
+        Input in{frame, down, p1};
+        auto& sn = s.snap[p1 ? 0 : 1];
+        if (sn.ok) {
+            in.fix = true;
+            in.x = sn.x;
+            in.y = sn.y;
+            in.rot = sn.rot;
+            in.yv = sn.yv;
+        }
+        return in;
+    }
+    // playback: the player is put exactly where it was in the recording, then the button is pressed
+    void applyFix(PlayerObject* p, Input const& in) {
+        if (!p || !in.fix) return;
+        CCPoint pos(in.x, in.y);
+        p->m_position = pos;
+        p->setPosition(pos);
+        p->setRotation(in.rot);
+        p->m_yVelocity = in.yv;
+    }
 
     void syncTrial() { s.trial = s.macro; }
     void syncCursor(int frame) {
@@ -261,6 +299,17 @@ namespace {
         o << '\n';
         for (auto& p : s.relPos) { std::snprintf(b, sizeof b, "%.1f,%.1f;", p.x, p.y); o << b; }
         o << '\n';
+        // 7: bot frame fix, one entry per input: "x,y,yVelocity,rotation;" or "-;"
+        char fb[128];
+        for (auto& i : s.macro) {
+            if (i.fix) {
+                std::snprintf(fb, sizeof fb, "%.9g,%.9g,%.17g,%.9g;", i.x, i.y, i.yv, i.rot);
+                o << fb;
+            } else {
+                o << "-;";
+            }
+        }
+        o << '\n';
         return o.str();
     }
 
@@ -272,7 +321,7 @@ namespace {
             else if (ch != '\r') cur += ch;
         }
         if (!cur.empty()) lines.push_back(cur);
-        while (lines.size() < 6) lines.emplace_back();
+        while (lines.size() < 7) lines.emplace_back();
 
         s.macro.clear();
         parse(lines[0], [](int f, int d, int p, int) { s.macro.push_back({f, d != 0, p != 0}); });
@@ -307,6 +356,27 @@ namespace {
             if (q < s.relPos.size()) s.relPos[q] = CCPoint(x, y);
             ++q;
         });
+        // bot frame fix (older replays do not have it: they play without it)
+        {
+            size_t idx = 0, pos = 0;
+            auto& str = lines[6];
+            while (pos < str.size() && idx < s.macro.size()) {
+                auto end = str.find(';', pos);
+                if (end == std::string::npos) break;
+                float x, y, rot;
+                double yv;
+                auto& in = s.macro[idx];
+                if (std::sscanf(str.substr(pos, end - pos).c_str(), "%f,%f,%lf,%f", &x, &y, &yv, &rot) == 4) {
+                    in.fix = true;
+                    in.x = x;
+                    in.y = y;
+                    in.yv = yv;
+                    in.rot = rot;
+                }
+                ++idx;
+                pos = end + 1;
+            }
+        }
         buildCues();
         syncTrial();
         s.cursor = 0;
@@ -434,13 +504,16 @@ namespace {
         } else {
             s.trial[c.down].frame += off;
             if (c.rel >= 0) s.trial[c.rel].frame += off;
+            if (s.trial[c.down].frame < 1) return false;
             if (s.trial[c.down].frame >= c.nextPress) return false;
             // the respawn point is before the earliest press we try; never move a press in front of it
             if (s.cpOk[click] == 1 && s.trial[c.down].frame < s.cpFrame[click]) return false;
         }
-        for (size_t i = 0; i < s.trial.size(); ++i) {
-            if (s.trial[i].frame < 1) return false;
-            if (i > 0 && s.trial[i].frame < s.trial[i - 1].frame) return false;
+        // Only the moved inputs are checked. Before, EVERY input had to be at frame 1 or later - but every
+        // recording starts with a release at frame 0, so every shifted run was refused without being tried and
+        // every click came out as "1 frame".
+        for (size_t i = 1; i < s.trial.size(); ++i) {
+            if (s.trial[i].frame < s.trial[i - 1].frame) return false;
         }
         s.checkFrame = c.checkFrame;
         return true;
@@ -502,10 +575,8 @@ namespace {
     }
 
     void complete() {
-        if (Cfg::get().saveOnFinish) {
-            buildCues();
-            autosave();
-        }
+        buildCues();
+        autosave();          // results are always saved with the replay
         int fb = s.fallbacks, br = s.broken;
         std::string extra;
         if (fb) extra += ", " + std::to_string(fb) + " via restart";
@@ -518,9 +589,12 @@ namespace {
         while (s.k < s.limit) {
             if (makeTrial(s.k, s.off, s.dir)) { s.needReset = true; return; }
             // impossible shift (would cross another input) counts as the end of that side
-            if (s.dir != Control && s.k < static_cast<int>(s.notes.size()))
+            if (s.dir != Control && s.k < static_cast<int>(s.notes.size())) {
                 s.notes[s.k] += std::string(s.notes[s.k].empty() ? "" : ", ") + (s.dir <= DownLate ? "" : "rel") +
                                 (s.off > 0 ? "+" : "") + std::to_string(s.off) + " blocked";
+                log::info("[counter] click {} {}{}{}: not possible (would cross another input)", s.k + 1,
+                          s.dir <= DownLate ? "press " : "release ", s.off > 0 ? "+" : "", s.off);
+            }
             nextSide();
         }
         complete();
@@ -600,6 +674,9 @@ namespace {
                                 (s.off > 0 ? "+" : "") + std::to_string(s.off) + " died +" +
                                 std::to_string(s.lastDeathFrame - press) + " obj " + std::to_string(s.lastDeathId) +
                                 " (need +" + std::to_string(s.clicks[s.k].checkFrame - press) + ")";
+                log::info("[counter] click {} {}{}{}: died at +{} (obj {}), needed +{}", s.k + 1,
+                          s.dir <= DownLate ? "press " : "release ", s.off > 0 ? "+" : "", s.off,
+                          s.lastDeathFrame - press, s.lastDeathId, s.clicks[s.k].checkFrame - press);
             }
             if (!s.trialPath.empty()) {
                 s.lines.push_back({s.trialPath, ok});
@@ -682,7 +759,7 @@ bool filterInput(bool, int, bool) {
 // the next step, so it is stamped with that step's frame when the step starts.
 void onInput(GJBaseGameLayer*, bool down, int button, bool p1) {
     if (!s.recording || s.injecting || button != 1) return;
-    if (s.inStep) s.macro.push_back({s.stepFrame, down, p1});
+    if (s.inStep) s.macro.push_back(recordedInput(s.stepFrame, down, p1));
     else s.pendingRec.push_back({down, p1});
 }
 
@@ -701,8 +778,14 @@ void beforeStep(GJBaseGameLayer* l) {
     int f = frameOf(l);
     s.stepFrame = f;
     s.inStep = true;
+    // where the players are at the start of this step (once per frame), stored with every recorded input
+    if (s.recording && f != s.snapFrame) {
+        s.snapFrame = f;
+        takeSnap(l->m_player1, s.snap[0]);
+        takeSnap(l->m_gameState.m_isDualMode ? l->m_player2 : nullptr, s.snap[1]);
+    }
     if (!s.pendingRec.empty()) {
-        if (s.recording) for (auto& [down, p1] : s.pendingRec) s.macro.push_back({f, down, p1});
+        if (s.recording) for (auto& [down, p1] : s.pendingRec) s.macro.push_back(recordedInput(f, down, p1));
         s.pendingRec.clear();
     }
     if (active() && s.needReset) return;      // the old run is still going until the reset happens
@@ -750,6 +833,9 @@ void beforeStep(GJBaseGameLayer* l) {
                     s.relMatters[ci] = p->m_isShip || p->m_isDart || p->m_isRobot;
                 }
             }
+            // bot playback (not counting - counting must keep the physics of the shifted inputs): put the
+            // player exactly where the recording had it, so the run can never drift away from the recording
+            if (!active() && in.fix) applyFix(in.p1 ? l->m_player1 : l->m_player2, in);
             l->handleButton(in.down, 1, in.p1);
         }
         s.injecting = false;
@@ -820,6 +906,7 @@ void onReset(PlayLayer* pl) {
         }
     }
     s.pendingRec.clear();        // clicks of the old attempt never leak into the new one
+    s.snapFrame = -1;            // the first step of the new attempt takes a fresh snapshot
     int f = frameOf(pl);
     // the restart Record mode does itself always starts the recording (a start position or practice mode can
     // make the first frame bigger than 1, and then the recording never started before)
@@ -1045,7 +1132,7 @@ std::string summaryText() {
     std::snprintf(buf, sizeof buf, "%d clicks   average window %.1f f\nTightest clicks:\n",
                   static_cast<int>(idx.size()), sum / idx.size());
     o << buf;
-    for (size_t n = 0; n < std::min<size_t>(5, idx.size()); ++n) {
+    for (size_t n = 0; n < std::min<size_t>(3, idx.size()); ++n) {
         auto& r = s.results[idx[n]];
         std::snprintf(buf, sizeof buf, "#%d  frame %d   %df  (-%d / +%d)\n", static_cast<int>(idx[n]) + 1, r.frame,
                       r.window(), r.early, r.late);

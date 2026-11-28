@@ -26,7 +26,17 @@ namespace noclip {
     void onHit();              // called instead of dying
     void onStep();
     float accuracy();          // 0..100
+    int deaths();              // how many times you "died" in this attempt
+    bool flashing();           // a hit happened within the last 0.1 s (hitboxes flash)
     void reset();
+}
+
+// Safe mode: an attempt in which any tool was used (noclip, speedhack, TPS, hitboxes, trail, hitborders,
+// pathfinder, layout mode, bot playback, counter) is never saved - no new best, no completion.
+namespace safe {
+    void onAttemptStart(PlayLayer*, bool newLevel);   // level entered / restarted / respawned
+    void check(PlayLayer*);                           // every frame and before a completion
+    bool tainted();                                   // this attempt will not be saved
 }
 
 namespace speed {
@@ -43,6 +53,7 @@ namespace practice {
 
 namespace layout {
     void apply(PlayLayer*);    // layout mode: hide decoration, paint hitbox objects white (or undo it)
+    void refresh(PlayLayer*);  // every frame: applies a switch change right away (no level re-open needed)
     void reset();              // forget everything about the current level (leaving / entering a level)
     bool blockTrigger(GameObject*); // layout mode: true = this color / pulse / alpha trigger does nothing
     // every level color change goes through this; false = ignore it (layout mode keeps bg/ground blue)
@@ -54,6 +65,12 @@ namespace counter {
         int frame;
         bool down;
         bool p1;
+        // bot frame fix: where the player was when this input happened in the recording. Playback puts the
+        // player exactly there before pressing, so tiny differences can never add up and the bot follows the
+        // recorded run exactly.
+        bool fix = false;
+        float x = 0.f, y = 0.f, rot = 0.f;
+        double yv = 0.0;
     };
     struct Result {
         int frame = 0;           // the press
@@ -142,6 +159,7 @@ namespace hud {
     void detach();             // the level is going away: forget its labels
     void update(PlayLayer*);
     void flash(std::string const& text);
+    void noclipFlash();          // red screen flash on a noclip death
 }
 
 namespace ui {

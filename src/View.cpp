@@ -24,21 +24,15 @@ namespace kt::view {
 namespace {
     constexpr float kChunk = 480.f;
 
+    // window sizes and their colors: 1, 2, 3, 4, 5, 6, 7, 8, 9-12, 13+ frames. The colors are set in the
+    // Window counter tab (tap a color to change it).
     struct Bucket {
         char const* label;
         int lo, hi;
-        ccColor3B col;
     };
     constexpr Bucket kBuckets[] = {
-        {"0-1:", 0, 1, {255, 80, 80}},
-        {"2:", 2, 2, {255, 160, 70}},
-        {"3:", 3, 3, {255, 225, 90}},
-        {"4:", 4, 4, {255, 255, 255}},
-        {"5-6:", 5, 6, {120, 235, 120}},
-        {"7-8:", 7, 8, {110, 215, 230}},
-        {"9-12:", 9, 12, {130, 150, 255}},
-        {"13-16:", 13, 16, {185, 120, 255}},
-        {"17-24:", 17, 999, {255, 120, 210}},
+        {"1:", 0, 1}, {"2:", 2, 2}, {"3:", 3, 3}, {"4:", 4, 4}, {"5:", 5, 5},
+        {"6:", 6, 6}, {"7:", 7, 7}, {"8:", 8, 8}, {"9-12:", 9, 12}, {"13+:", 13, 9999},
     };
     constexpr int kBucketCount = sizeof(kBuckets) / sizeof(kBuckets[0]);
 
@@ -46,7 +40,18 @@ namespace {
         for (int b = 0; b < kBucketCount; ++b) if (w >= kBuckets[b].lo && w <= kBuckets[b].hi) return b;
         return kBucketCount - 1;
     }
-    ccColor3B colorFor(int w) { return kBuckets[bucketOf(w)].col; }
+    ccColor3B bucketColor(int b) {
+        int v = *Cfg::get().windowColor(b);
+        return {static_cast<GLubyte>((v >> 16) & 0xFF), static_cast<GLubyte>((v >> 8) & 0xFF),
+                static_cast<GLubyte>(v & 0xFF)};
+    }
+    ccColor3B colorFor(int w) { return bucketColor(bucketOf(w)); }
+    // changes whenever a color is changed in the menu (then rings and the list are drawn again)
+    long long colorKey() {
+        long long k = 0;
+        for (int b = 0; b < kBucketCount; ++b) k = k * 31 + *Cfg::get().windowColor(b);
+        return k;
+    }
     ccColor4F c4(ccColor3B c, float a = 1.f) { return {c.r / 255.f, c.g / 255.f, c.b / 255.f, a}; }
 
     // thick ring ("donut")
@@ -259,8 +264,8 @@ namespace {
             auto win = CCDirector::get()->getWinSize();
             float y = win.height - 14.f;
             for (int b = 0; b < kBucketCount; ++b) {
-                label(g_stats, kBuckets[b].label, {6.f, y}, 0.4f, kBuckets[b].col, {0.f, 0.5f});
-                g_statNum[b] = label(g_stats, "0", {96.f, y}, 0.4f, kBuckets[b].col, {1.f, 0.5f});
+                label(g_stats, kBuckets[b].label, {6.f, y}, 0.4f, bucketColor(b), {0.f, 0.5f});
+                g_statNum[b] = label(g_stats, "0", {96.f, y}, 0.4f, bucketColor(b), {1.f, 0.5f});
                 y -= 16.f;
             }
             g_statPct = label(g_stats, "0.00%", {6.f, 26.f}, 0.4f, {255, 255, 255}, {0.f, 0.5f});
@@ -375,6 +380,15 @@ void update(PlayLayer* pl) {
     if (pl != g_layer) {
         reset();
         g_layer = pl;
+    }
+    // a window color was changed in the menu: rings, list and the top right value are drawn again
+    static long long s_colors = 0;
+    long long ck = colorKey();
+    if (ck != s_colors) {
+        s_colors = ck;
+        if (g_ringsRoot) { drop(g_ringsRoot); g_ringsCh.clear(); g_ringsShown = 0; }
+        if (g_stats) { drop(g_stats); g_statKey = -1; for (auto& l : g_statNum) l = nullptr; }
+        g_lastShown = -2;
     }
     auto& c = Cfg::get();
     bool counting = counter::isCounting();

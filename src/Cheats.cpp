@@ -7,19 +7,83 @@
 
 using namespace geode::prelude;
 
+// Noclip: accuracy (ticks without a hit), deaths (every time you run INTO something - staying inside a spike is
+// one death, not one per tick), and on every death the hitboxes flash for 0.1 s and the screen flashes red.
 namespace kt::noclip {
 namespace {
-    int g_steps = 0, g_bad = 0;
-    bool g_hitThisStep = false;
+    int g_steps = 0, g_bad = 0, g_deaths = 0;
+    bool g_hitThisStep = false, g_hitLastStep = false;
+    std::chrono::steady_clock::time_point g_lastHit{};
+    bool g_everHit = false;
 }
-void onHit() { g_hitThisStep = true; }
+void onHit() {
+    if (!g_hitThisStep && !g_hitLastStep) {
+        ++g_deaths;
+        hud::noclipFlash();
+    }
+    g_hitThisStep = true;
+    g_lastHit = std::chrono::steady_clock::now();
+    g_everHit = true;
+}
 void onStep() {
     ++g_steps;
     if (g_hitThisStep) ++g_bad;
+    g_hitLastStep = g_hitThisStep;
     g_hitThisStep = false;
 }
 float accuracy() { return g_steps ? 100.f * (1.f - static_cast<float>(g_bad) / g_steps) : 100.f; }
-void reset() { g_steps = g_bad = 0; g_hitThisStep = false; }
+int deaths() { return g_deaths; }
+bool flashing() {
+    if (!g_everHit || !Cfg::get().noclip) return false;
+    return std::chrono::steady_clock::now() - g_lastHit < std::chrono::milliseconds(100);
+}
+void reset() {
+    g_steps = g_bad = g_deaths = 0;
+    g_hitThisStep = g_hitLastStep = false;
+    g_everHit = false;
+}
+}
+
+// Safe mode: as soon as any tool is used during an attempt, that attempt becomes a "test" run (like a start
+// position): no new best, no completion, nothing submitted. Before, only noclip / speedhack / TPS were checked
+// and only when the level was completed - a new best on death was still saved.
+namespace kt::safe {
+namespace {
+    bool g_tainted = false;
+    bool g_origTest = false;       // the level's own test mode (start position) - put back on a clean attempt
+    PlayLayer* g_owner = nullptr;
+
+    bool toolsOn() {
+        auto& c = Cfg::get();
+        return c.noclip || (c.speedhack && c.speed != 1.f) || (c.tpsBypass && c.tps != 240.f) || c.hitboxes ||
+               c.playerHitbox || c.hitboxTrail || c.hitborders || c.pathfinder || c.layoutMode ||
+               counter::botPlaying() || counter::isCounting();
+    }
+}
+
+void check(PlayLayer* pl) {
+    if (!pl) return;
+    if (!g_tainted) {
+        if (!Cfg::get().safeMode || !toolsOn()) return;
+        g_tainted = true;
+        log::info("[safe] a tool is on: this attempt will not be saved");
+    }
+    pl->m_isTestMode = true;
+}
+
+void onAttemptStart(PlayLayer* pl, bool newLevel) {
+    if (!pl) return;
+    if (newLevel || g_owner != pl) {
+        g_owner = pl;
+        g_origTest = pl->m_isTestMode;
+    } else if (g_tainted) {
+        pl->m_isTestMode = g_origTest;
+    }
+    g_tainted = false;
+    check(pl);
+}
+
+bool tainted() { return g_tainted; }
 }
 
 namespace kt::speed {
@@ -230,5 +294,10 @@ void apply(PlayLayer* pl) {
     }
     if (!any) g_orig.clear();
     g_applied = any;
+}
+
+// every frame: a change of the switch is applied right away (cheap: nothing happens when nothing changed)
+void refresh(PlayLayer* pl) {
+    if (g_owner != pl || Cfg::get().layoutMode != g_applied) apply(pl);
 }
 }

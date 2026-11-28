@@ -4,11 +4,10 @@
 // other bots and counters hook the same functions). Otherwise, for example, another mod's noclip swallowed the
 // death before the counter ever saw it, or another practice fix overwrote the player after our respawn.
 //
-// Counting safety: while counting, deaths are swallowed and your own clicks are blocked (the counter clicks
-// and decides itself). That is only allowed while the counter is REALLY driving the level. Before, the level
-// could lose its "ready" mark while counting was on: nothing was counted, but deaths were still swallowed -
-// the player just ran through every object. Now the ready mark repairs itself, and if counting still cannot
-// run it is stopped right away (with the reason in the counter tab) instead of turning into noclip.
+// Level lifetime: the mod works with a level from the moment it finished loading (setupHasCompleted) until you
+// quit it (onQuit) or it is destroyed. PlayLayer::onExit is NOT used any more: GD calls it while you are still
+// in the level (pausing), and treating that as "left the level" switched everything off - the counter stopped
+// with "level was not ready", and hitboxes / the yellow line froze, also after restarting.
 #include "Common.hpp"
 #include <Geode/modify/PlayLayer.hpp>
 #include <Geode/modify/GJBaseGameLayer.hpp>
@@ -30,25 +29,12 @@ namespace {
         ~FastForward() { g_fastForward = false; }     // never stays on, whatever happens inside the burst
     };
 
-    // the level that finished loading and has not been left yet
-    PlayLayer* g_setup = nullptr;
-    // g_setup while it is on screen. Nothing of the mod draws or simulates outside of it: the game already runs
-    // frames while a level is still loading, and touching the previous level's nodes then was a crash.
+    // the level that finished loading and has not been left yet. Nothing of the mod draws or simulates
+    // outside of it: the game already runs frames while a level is still loading.
     PlayLayer* g_ready = nullptr;
-    // the level is still alive but another scene was put on top of it (it comes back when that one closes)
-    PlayLayer* g_away = nullptr;
 
     int g_steps = 0;          // physics steps run so far (to see whether a counting burst moved the game at all)
     int g_idleBursts = 0;     // counting bursts in a row that ran no physics step
-
-    // The ready mark repairs itself: a level that finished loading, was never left and is on screen is ready.
-    PlayLayer* ready(PlayLayer* pl) {
-        if (pl && g_ready != pl && g_setup == pl && pl->isRunning()) {
-            g_ready = pl;
-            g_away = nullptr;
-        }
-        return g_ready;
-    }
 
     // everything that holds pointers into a level lets go of them while that level still exists
     void leaveLevel() {
@@ -59,13 +45,10 @@ namespace {
         kt::hud::detach();
         kt::layout::reset();
         g_ready = nullptr;
-        g_away = nullptr;
-        g_setup = nullptr;
     }
 
-    // Lives as a child of the PlayLayer and dies with it. If a level is destroyed without onQuit / onExit
-    // reaching us (e.g. it was under another scene that got replaced), the mod forgets it here instead of
-    // touching freed nodes later.
+    // Lives as a child of the PlayLayer and dies with it. If a level is destroyed without onQuit reaching us
+    // (another mod replacing the scene...), the mod forgets it here instead of touching freed nodes later.
     class LevelGuard : public CCNode {
     public:
         PlayLayer* m_owner = nullptr;
@@ -81,7 +64,7 @@ namespace {
             return nullptr;
         }
         ~LevelGuard() override {
-            if (!m_owner || (g_ready != m_owner && g_away != m_owner && g_setup != m_owner)) return;
+            if (!m_owner || g_ready != m_owner) return;
             kt::counter::onLevelExit();
             kt::path::forget();       // never touch the dummy: its level is being destroyed right now
             kt::hitbox::enter();
@@ -89,8 +72,6 @@ namespace {
             kt::hud::detach();
             kt::layout::reset();
             g_ready = nullptr;
-            g_away = nullptr;
-            g_setup = nullptr;
         }
     };
 }
@@ -123,46 +104,24 @@ class $modify(KtPlayLayer, PlayLayer) {
         kt::hud::attach(this);
         kt::layout::apply(this);
         kt::counter::onLevelEnter(this);
+        kt::safe::onAttemptStart(this, true);
         if (auto guard = LevelGuard::create(this)) this->addChild(guard);
-        g_setup = this;
         g_ready = this;
-        g_away = nullptr;
         g_idleBursts = 0;
     }
 
     void onQuit() {
         kt::counter::cancelCounting();     // never leave the game running at counting speed
-        if (g_setup == this || g_ready == this || g_away == this) leaveLevel();
+        if (g_ready == this) leaveLevel();
         PlayLayer::onQuit();
-    }
-
-    // Leaving the level any other way than the pause menu (another mod replacing the scene...) cleans up.
-    // A scene pushed ON TOP of the level (it stays alive underneath) only pauses the mod until it comes back.
-    void onExit() {
-        if (g_ready == this || g_setup == this) {
-            if (CCDirector::get()->isSendCleanupToScene()) {
-                leaveLevel();
-            } else {
-                g_away = this;
-                g_ready = nullptr;
-            }
-        }
-        PlayLayer::onExit();
-    }
-
-    // the level is shown again (also after a scene on top of it was closed)
-    void onEnterTransitionDidFinish() {
-        PlayLayer::onEnterTransitionDidFinish();
-        if (g_away == this) {
-            g_away = nullptr;
-            g_ready = this;
-        }
     }
 
     void postUpdate(float dt) {
         PlayLayer::postUpdate(dt);
-        if (ready(this) != this) return;    // level still loading / already left: touch nothing
+        if (g_ready != this) return;        // level still loading / already left: touch nothing
+        kt::safe::check(this);
         if (g_fastForward) return;          // counting burst: drawn once afterwards
+        kt::layout::refresh(this);          // layout mode switched in the menu: applied right away
         // pathfinder first: it borrows level objects for its preview and puts them back, so the hitboxes /
         // hitborders are drawn from the restored level
         kt::path::update(this);
@@ -184,7 +143,7 @@ class $modify(KtPlayLayer, PlayLayer) {
             return;
         }
         // counting that is not really running must never act like noclip
-        if (kt::counter::isCounting() && ready(this) != this)
+        if (kt::counter::isCounting() && g_ready != this)
             kt::counter::abortCounting("Stopped - the level was not ready for counting, try again");
         if (kt::counter::onDeath(this, obj)) return;
         if (Cfg::get().noclip) {
@@ -203,6 +162,7 @@ class $modify(KtPlayLayer, PlayLayer) {
         kt::counter::onLoadCheckpoint(this, nullptr);
         kt::practice::sync(this);
         kt::layout::apply(this);
+        kt::safe::onAttemptStart(this, false);          // a new attempt starts clean (if no tool is on)
     }
 
     // a practice checkpoint is placed: the bot recorder remembers the whole player with it
@@ -220,8 +180,8 @@ class $modify(KtPlayLayer, PlayLayer) {
 
     void levelComplete() {
         if (kt::counter::onComplete(this)) return;
-        // Safe Mode: anything that changes gameplay marks the run as a test so nothing is submitted.
-        if (Cfg::get().safeMode && Cfg::get().cheating()) m_isTestMode = true;
+        // Safe mode: an attempt that used any tool is marked as a test run, so nothing is saved or submitted
+        kt::safe::check(this);
         // A level finished by replay playback was not played by you: never save or submit it.
         if (kt::counter::botPlaying()) m_isTestMode = true;
         PlayLayer::levelComplete();
@@ -245,8 +205,7 @@ class $modify(KtBaseLayer, GJBaseGameLayer) {
         kt::counter::beforeStep(this);
         GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
         kt::counter::afterStep();
-        // hitbox trail / center line: one point per physics tick (so it follows the TPS) - also while counting,
-        // otherwise the yellow center line stopped following the player during a count
+        // hitbox trail / center line: one point per physics tick (so it follows the TPS), also while counting
         if (!isHalfTick && g_ready && static_cast<GJBaseGameLayer*>(g_ready) == this) {
             kt::hitbox::onTick(g_ready);
         }
@@ -288,6 +247,7 @@ class $modify(KtBaseLayer, GJBaseGameLayer) {
                 g_idleBursts = 0;
             }
         }
+        kt::safe::check(pl);
         kt::hitbox::update(pl);
         kt::view::update(pl);
         kt::hud::update(pl);
@@ -299,7 +259,7 @@ class $modify(KtBaseLayer, GJBaseGameLayer) {
         auto pl = PlayLayer::get();
         bool mine = pl && static_cast<GJBaseGameLayer*>(pl) == this;
         if (mine && kt::counter::isCounting() && !g_fastForward) {
-            if (ready(pl) == pl) {
+            if (g_ready == pl) {
                 countBurst(pl);
                 return;
             }

@@ -145,8 +145,10 @@ namespace {
         CCLabelBMFont* m_cardName = nullptr;
         CCLabelBMFont* m_cardSub = nullptr;
         CCMenuItemToggler* m_radios[3] = {nullptr, nullptr, nullptr};
-        int m_tab = Replay;
+        int m_tab = Counter;
         float m_y = 0.f;
+        float m_step = 30.f;               // row height (smaller on tabs with many rows)
+        std::vector<CCSprite*> m_swatches; // window color buttons (Window counter tab)
 
         bool setup() {
             if (!FLAlertLayer::init(110)) return false;
@@ -254,7 +256,7 @@ namespace {
             t->setPosition({contentW(), m_y});
             m_contentMenu->addChild(t);
             m_bools.push_back({&ref, restart});
-            m_y -= 30.f;
+            m_y -= m_step;
         }
 
         // editable = a small text box next to the slider where the exact value can be typed
@@ -284,7 +286,7 @@ namespace {
                 val = text(buf, contentW() + 10.f, m_y, 0.32f, kAccent, m_content, 1.f);
             }
             m_sliders.push_back({f, i, lo, hi, val, input, sl, fmt});
-            m_y -= 30.f;
+            m_y -= m_step;
         }
 
         void onTyped(size_t idx, std::string const& s) {
@@ -335,6 +337,8 @@ namespace {
             m_sliders.clear();
             m_status = m_summary = m_nameLabel = m_cardName = m_cardSub = nullptr;
             for (auto& r : m_radios) r = nullptr;
+            m_swatches.clear();
+            m_step = 30.f;
             m_contentMenu = CCMenu::create();
             m_contentMenu->setPosition({0.f, 0.f});
             m_content->addChild(m_contentMenu, 2);
@@ -353,7 +357,7 @@ namespace {
             switch (m_tab) {
                 case Cheats:
                     addToggle("Noclip", c.noclip);
-                    addToggle("Safe mode (no submit)", c.safeMode);
+                    addToggle("Safe mode (no save if tools used)", c.safeMode);
                     addToggle("Speedhack", c.speedhack);
                     addSlider("Speed", &c.speed, nullptr, 0.01f, 10.f, "%.2f", true);
                     addToggle("Physical TPS (240+)", c.tpsBypass);
@@ -361,11 +365,13 @@ namespace {
                     addToggle("Show TPS", c.showTps);
                     break;
                 case Hitbox:
+                    m_step = 26.f;
                     addToggle("Show hitboxes", c.hitboxes);
                     addToggle("Player hitbox", c.playerHitbox);
                     addToggle("Hitbox trail", c.hitboxTrail);
                     addToggle("Hitborders (NaN style)", c.hitborders);
                     addSlider("Trail length", nullptr, &c.trailLen, 5.f, 200.f, "%.0f");
+                    addSlider("Trail opacity", &c.trailAlpha, nullptr, 0.05f, 1.f, "%.2f");
                     addSlider("Fill opacity", &c.hitFill, nullptr, 0.f, 1.f, "%.2f");
                     addSlider("Border width", &c.hitBorder, nullptr, 0.5f, 4.f, "%.1f");
                     break;
@@ -375,7 +381,7 @@ namespace {
                     text("green = hold   red = release", 0.f, m_y - 2.f, 0.3f, kMuted, m_content);
                     break;
                 case Display:
-                    addToggle("Layout mode (re-open level)", c.layoutMode, true);
+                    addToggle("Layout mode", c.layoutMode);
                     addToggle("Practice music sync", c.practiceSync);
                     addToggle("Counter overlay", c.counterOverlay);
                     addToggle("Window cue on screen", c.counterHud);
@@ -435,47 +441,102 @@ namespace {
             addButton("Open Replays Folder", bx, m_y, menu_selector(ToolkitMenu::onFolder), tex, 230);
         }
 
-        // Window counter tab, laid out like Antic's Counter: replay card, Count / Stop, Save On Finish, Copy Info.
+        // Window counter tab - everything on one screen, in the order you use it:
+        //   1 Record (play the level)   2 Count   (Stop)
+        // then the replay card, the window colors (tap one to change it), status and results.
         void buildCounter() {
             float cw = contentW();
+            text("1. Record: resume and play   2. Count: resume and wait", 0.f, m_y + 2.f, 0.24f, kMuted, m_content);
+            m_y -= 22.f;
+            addButton("Record", cw / 6.f, m_y, menu_selector(ToolkitMenu::onRecord), "GJ_button_02.png", 96);
+            addButton("Count", cw / 2.f, m_y, menu_selector(ToolkitMenu::onCount), "GJ_button_01.png", 96);
+            addButton("Stop", cw * 5.f / 6.f, m_y, menu_selector(ToolkitMenu::onCancel), "GJ_button_06.png", 96);
+            m_y -= 36.f;
+
+            // replay card: which replay is counted, and Change to pick another one
             auto card = CCScale9Sprite::create("square02b_001.png");
-            card->setContentSize({cw + 16.f, 40.f});
+            card->setContentSize({cw + 16.f, 36.f});
             card->setColor({34, 39, 52});
             card->setOpacity(255);
-            card->setPosition({cw / 2.f, m_y - 10.f});
+            card->setPosition({cw / 2.f, m_y});
             m_content->addChild(card, 1);
-            m_cardName = text("", 0.f, m_y - 2.f, 0.4f, {255, 255, 255}, m_content);
-            m_cardSub = text("", 0.f, m_y - 19.f, 0.26f, kMuted, m_content);
+            m_cardName = text("", 0.f, m_y + 7.f, 0.36f, {255, 255, 255}, m_content);
+            m_cardSub = text("", 0.f, m_y - 8.f, 0.24f, kMuted, m_content);
             m_cardName->setZOrder(3);
             m_cardSub->setZOrder(3);
-            addButton("Change", cw - 26.f, m_y - 10.f, menu_selector(ToolkitMenu::onChange), "GJ_button_02.png", 56);
-            m_y -= 50.f;
-
-            addButton("Count Macro", cw * 0.25f, m_y, menu_selector(ToolkitMenu::onCount), "GJ_button_01.png", 150);
-            addButton("Stop", cw * 0.75f, m_y, menu_selector(ToolkitMenu::onCancel), "GJ_button_06.png", 150);
+            addButton("Change", cw - 26.f, m_y, menu_selector(ToolkitMenu::onChange), "GJ_button_04.png", 56);
             m_y -= 32.f;
-            addToggle("Save On Finish", Cfg::get().saveOnFinish);
+
+            m_step = 26.f;
             addToggle("Show Results List", Cfg::get().counterList);
-            m_y += 2.f;
-            addButton("Copy Info", cw / 2.f, m_y, menu_selector(ToolkitMenu::onCopy), "GJ_button_04.png", 316);
+
+            // window colors: 1 2 3 4 5 6 7 8 9-12 13+ frames - tap a color to change it
+            text("Colors", 0.f, m_y, 0.3f, kText, m_content);
+            char const* names[10] = {"1", "2", "3", "4", "5", "6", "7", "8", "9+", "13+"};
+            float x0 = 62.f, gap = (cw - x0 + 6.f) / 10.f;
+            for (int b = 0; b < 10; ++b) {
+                auto spr = CCSprite::create("square02b_001.png");
+                float sz = std::max(1.f, spr->getContentSize().width);
+                spr->setScale(18.f / sz);
+                int v = *Cfg::get().windowColor(b);
+                spr->setColor({static_cast<GLubyte>((v >> 16) & 0xFF), static_cast<GLubyte>((v >> 8) & 0xFF),
+                               static_cast<GLubyte>(v & 0xFF)});
+                auto btn = CCMenuItemSpriteExtra::create(spr, this, menu_selector(ToolkitMenu::onSwatch));
+                btn->setTag(b);
+                btn->setPosition({x0 + gap * b, m_y});
+                m_contentMenu->addChild(btn);
+                m_swatches.push_back(spr);
+                auto l = CCLabelBMFont::create(names[b], "bigFont.fnt");
+                l->setScale(0.2f);
+                l->setColor({20, 20, 20});
+                l->setPosition({x0 + gap * b, m_y});
+                m_content->addChild(l, 4);
+            }
             m_y -= 26.f;
 
-            m_status = text("", 0.f, m_y, 0.3f, kAccent, m_content);
-            m_summary = text("", 0.f, m_y - 12.f, 0.26f, kText, m_content);
+            addButton("Copy Info", cw / 2.f, m_y, menu_selector(ToolkitMenu::onCopy), "GJ_button_04.png", 316);
+            m_y -= 24.f;
+
+            m_status = text("", 0.f, m_y, 0.28f, kAccent, m_content);
+            m_summary = text("", 0.f, m_y - 11.f, 0.24f, kText, m_content);
             m_summary->setAnchorPoint({0.f, 1.f});
 
-            // other mods that hook the same game functions (bots, noclip, speedhack, practice fix): say which
-            // ones are installed and what to turn off, since their features change the runs being counted
+            // other mods that hook the same game functions: say to turn their gameplay features off
             auto loaded = [](char const* id) { return Loader::get()->isModLoaded(id); };
             std::string others;
             if (loaded("peony.silicate")) others += "Silicate ";
             if (loaded("thesillydoggo.qolmod")) others += "QOLMod ";
-            if (loaded("anticroom.antics-counter")) others += "Antic's-Counter ";
             if (!others.empty()) {
-                text("Also installed: " + others, 0.f, -H + 46.f, 0.22f, kAccent, m_content);
-                text("While counting / recording, turn THEIR noclip, speedhack,", 0.f, -H + 37.f, 0.22f, kMuted, m_content);
-                text("practice fix and bot (record/playback) off.", 0.f, -H + 28.f, 0.22f, kMuted, m_content);
+                text(others + "installed: turn their noclip / speedhack / bot off while counting", 0.f, -H + 46.f,
+                     0.2f, kMuted, m_content);
             }
+        }
+
+        // tap a window color: it switches to the next color of the palette
+        void onSwatch(CCObject* s) {
+            static constexpr int kPalette[] = {0xFF4646, 0xFF963C, 0xFFE150, 0xFFFFFF, 0x82F078, 0x3CC864,
+                                               0x5ADCAA, 0x64D2F0, 0x3C8CFF, 0x7896FF, 0xB478FF, 0xFF78D2,
+                                               0xFF3CA0, 0xA0A0A0};
+            constexpr int n = sizeof(kPalette) / sizeof(kPalette[0]);
+            int b = static_cast<CCNode*>(s)->getTag();
+            int* col = Cfg::get().windowColor(b);
+            int idx = -1;
+            for (int i = 0; i < n; ++i) if (kPalette[i] == *col) idx = i;
+            *col = kPalette[(idx + 1) % n];
+            Cfg::get().save();
+            if (b >= 0 && b < static_cast<int>(m_swatches.size())) {
+                int v = *col;
+                m_swatches[b]->setColor({static_cast<GLubyte>((v >> 16) & 0xFF),
+                                         static_cast<GLubyte>((v >> 8) & 0xFF), static_cast<GLubyte>(v & 0xFF)});
+            }
+        }
+
+        // Record from the counter tab: the level restarts when you resume and your run is recorded
+        void onRecord(CCObject*) {
+            if (!PlayLayer::get()) { note("Open this inside a level"); return; }
+            counter::setMode(counter::Mode::Record);
+            note("Resume - the level restarts and your run is recorded");
+            tick(0.f);
         }
 
         void tick(float) {

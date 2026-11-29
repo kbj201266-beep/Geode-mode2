@@ -26,6 +26,8 @@ namespace {
     };
     std::deque<TrailBox> g_trail1, g_trail2;
     std::deque<CCPoint> g_center1, g_center2;
+    std::deque<CCPoint> g_clicks;      // where the clicks / releases happened (dots on the yellow line)
+    bool g_gdDraw = false;             // this mod switched GD's own hitbox drawing on in the current level
     constexpr char const* kNodeId = "kt-hitbox-node";
 
     // Every object that has a hitbox is shown: hazards (spikes, saws) red, blocks / slopes blue, everything
@@ -103,12 +105,20 @@ namespace {
         }
     }
 
-    // visible x range: the player sits about a third into the screen
+    // exactly the part of the level that is on screen (from the camera), so everything visible is drawn - also
+    // when the camera is zoomed or moved by triggers
     void viewRange(PlayLayer* pl, float& x0, float& x1) {
-        float w = CCDirector::get()->getWinSize().width;
+        auto win = CCDirector::get()->getWinSize();
+        if (auto layer = pl->m_objectLayer) {
+            auto a = layer->convertToNodeSpace(CCPoint(0.f, 0.f));
+            auto b = layer->convertToNodeSpace(CCPoint(win.width, win.height));
+            x0 = std::min(a.x, b.x) - 40.f;
+            x1 = std::max(a.x, b.x) + 40.f;
+            if (std::isfinite(x0) && std::isfinite(x1) && x1 > x0 && x1 - x0 < 20000.f) return;
+        }
         float px = pl->m_player1->getPositionX();
-        x0 = px - w * 0.6f;
-        x1 = px + w * 1.0f;
+        x0 = px - win.width * 0.6f;
+        x1 = px + win.width * 1.0f;
     }
 
     CCDrawNode* g_node = nullptr;     // kept as a pointer: no search through the level's children every frame
@@ -274,6 +284,14 @@ namespace {
         uint8_t level;      // 1 blue, 2 green, 3 red (higher wins)
     };
 
+    // NaN GD hitborder colors: dark red death area (almost opaque) with a bright red edge, solid blue landing
+    // area, see-through green for orbs / pads / portals with a bright green edge
+    const ccColor4F kRedFill{0.55f, 0.f, 0.f, 0.9f};
+    const ccColor4F kRedLine{1.f, 0.04f, 0.04f, 1.f};
+    const ccColor4F kBlueFill{0.04f, 0.1f, 1.f, 1.f};
+    const ccColor4F kGreenFill{0.05f, 0.85f, 0.1f, 0.45f};
+    const ccColor4F kGreenLine{0.25f, 1.f, 0.25f, 1.f};
+
     // One grid for all areas: every cell gets the highest level that covers it.
     void drawAreas(CCDrawNode* n, std::vector<Area> const& areas, float bw, float fillA) {
         if (areas.empty()) return;
@@ -292,10 +310,8 @@ namespace {
         int nx = static_cast<int>(xs.size()) - 1, ny = static_cast<int>(ys.size()) - 1;
         if (nx <= 0 || ny <= 0) return;
 
-        ccColor4F plain[4] = {{0, 0, 0, 0},
-                              {0.05f, 0.12f, 0.95f, 1.f},
-                              {0.1f, 0.75f, 0.2f, fillA},
-                              {0.55f, 0.05f, 0.05f, fillA}};
+        (void)fillA;
+        ccColor4F plain[4] = {{0, 0, 0, 0}, kBlueFill, kGreenFill, kRedFill};
         // Very busy screens would need a gigantic grid (cells = columns x rows): that ran out of memory and
         // crashed. Then every area is simply drawn on its own, blue first, red last (red still on top).
         if (static_cast<size_t>(nx) * static_cast<size_t>(ny) > 250000) {
@@ -304,7 +320,7 @@ namespace {
                     if (a.level != lvl) continue;
                     auto q = corners(a.r);
                     n->drawPolygon(q.data(), 4, plain[lvl], lvl >= 2 ? bw / 2.f : 0.f,
-                                   lvl == 3 ? ccColor4F{1.f, 0.1f, 0.1f, 1.f} : lvl == 2 ? ccColor4F{0.2f, 1.f, 0.3f, 1.f} : plain[1]);
+                                   lvl == 3 ? kRedLine : lvl == 2 ? kGreenLine : plain[1]);
                 }
             }
             return;
@@ -322,11 +338,8 @@ namespace {
                 for (int i = x0; i < x1 && i < nx; ++i) at(i, j) = std::max(at(i, j), a.level);
         }
 
-        ccColor4F fills[4] = {{0, 0, 0, 0},
-                              {0.05f, 0.12f, 0.95f, 1.f},             // blue (solid, no transparency like NaN's)
-                              {0.1f, 0.75f, 0.2f, fillA},             // green
-                              {0.55f, 0.05f, 0.05f, fillA}};          // red
-        ccColor4F borders[4] = {{0, 0, 0, 0}, {0, 0, 0, 0}, {0.2f, 1.f, 0.3f, 1.f}, {1.f, 0.1f, 0.1f, 1.f}};
+        ccColor4F fills[4] = {{0, 0, 0, 0}, kBlueFill, kGreenFill, kRedFill};
+        ccColor4F borders[4] = {{0, 0, 0, 0}, {0, 0, 0, 0}, kGreenLine, kRedLine};
 
         // fill: cells become as few rectangles as possible (a row run is stacked onto the run above it when
         // both have the same x range and color), so no two quads share an edge or overlap.
@@ -425,7 +438,9 @@ namespace {
                     case Kind::Hazard: redP.push_back(grownHull(shape, ox, oy)); break;
                     case Kind::Solid:
                         blueP.push_back(grownHull(shape, ox, oy));
-                        if (!obj->m_isPassable) redP.push_back(grownHull(shape, ix, iy));
+                        // 45 / 22.5 degree slopes have no red core (like NaN's hitborders); rotated blocks do
+                        if (!obj->m_isPassable && obj->m_objectType != GameObjectType::Slope)
+                            redP.push_back(grownHull(shape, ix, iy));
                         break;
                     case Kind::Special: greenP.push_back(grownHull(shape, ox, oy)); break;
                     default: break;
@@ -446,12 +461,10 @@ namespace {
         });
 
         float bw = Cfg::get().hitBorder;
-        float fa = std::clamp(Cfg::get().hitFill * 3.f, 0.15f, 0.85f);   // fill opacity slider also drives this view
-        ccColor4F blue{0.05f, 0.12f, 0.95f, 1.f};
-        for (auto& p : blueP) fillPoly(n, p, blue, 0.f, blue);
-        drawAreas(n, areas, bw, fa);
-        for (auto& p : greenP) fillPoly(n, p, {0.1f, 0.75f, 0.2f, fa}, bw / 2.f, {0.2f, 1.f, 0.3f, 1.f});
-        for (auto& p : redP) fillPoly(n, p, {0.55f, 0.05f, 0.05f, fa}, bw / 2.f, {1.f, 0.1f, 0.1f, 1.f});
+        for (auto& p : blueP) fillPoly(n, p, kBlueFill, 0.f, kBlueFill);
+        drawAreas(n, areas, bw, 1.f);
+        for (auto& p : greenP) fillPoly(n, p, kGreenFill, bw / 2.f, kGreenLine);
+        for (auto& p : redP) fillPoly(n, p, kRedFill, bw / 2.f, kRedLine);
 
         // the yellow center line gets its points per physics tick (onTick), so it always follows the player
         if (g_center1.empty()) pushCenter(g_center1, pl->m_player1);
@@ -459,6 +472,17 @@ namespace {
         if (pl->m_gameState.m_isDualMode) {
             if (g_center2.empty()) pushCenter(g_center2, pl->m_player2);
             drawCenter(n, g_center2, pl->m_player2);
+        }
+        // a dot on the yellow line at every click and release (like NaN's)
+        ccColor4F yellow{1.f, 0.95f, 0.1f, 1.f};
+        for (auto& c : g_clicks) {
+            constexpr int seg = 10;
+            CCPoint pts[seg];
+            for (int i = 0; i < seg; ++i) {
+                float a = 6.2831853f * i / seg;
+                pts[i] = CCPoint(c.x + 2.6f * std::cos(a), c.y + 2.6f * std::sin(a));
+            }
+            n->drawPolygon(pts, seg, yellow, 0.f, yellow);
         }
     }
 
@@ -550,6 +574,7 @@ void enter() {
     g_count = 0;
     g_sorted.clear();
     g_node = nullptr;
+    g_gdDraw = false;
     reset();
 }
 
@@ -560,13 +585,48 @@ void reset() {
     g_trail2.clear();
     g_center1.clear();
     g_center2.clear();
+    g_clicks.clear();
 }
 
-static void drawAll(PlayLayer* pl, CCDrawNode* node, Cfg const& c);
+// a click or release (yours, the bot's or the autoclicker's): a dot on the yellow line
+void onClick(PlayLayer* pl) {
+    if (!Cfg::get().hitborders || !pl || !pl->m_player1) return;
+    g_clicks.push_back(pl->m_player1->getPosition());
+    while (g_clicks.size() > 200) g_clicks.pop_front();
+    // dots that are older than the yellow line are dropped with it
+    if (!g_center1.empty()) {
+        float oldest = g_center1.front().x;
+        while (!g_clicks.empty() && g_clicks.front().x < oldest - 1.f) g_clicks.pop_front();
+    }
+}
+
+static void drawAll(PlayLayer* pl, CCDrawNode* node, Cfg const& c, bool gd);
+
+namespace {
+    // "Show hitboxes" uses GD's OWN hitbox drawing - the one practice mode and QOLMod use - so colors and range
+    // are exactly the same. Returns false if the level has no debug draw node (then the mod draws them itself).
+    bool gdHitboxes(PlayLayer* pl, bool on) {
+        if (!pl->m_debugDrawNode) return false;
+        if (on) {
+            pl->m_isDebugDrawEnabled = true;
+            pl->m_debugDrawNode->setVisible(true);
+            pl->updateDebugDraw();
+            g_gdDraw = true;
+            return true;
+        }
+        if (g_gdDraw) {            // switched off: back to whatever GD itself wants (practice option)
+            g_gdDraw = false;
+            pl->updateDebugDrawSettings();
+            if (!pl->m_isDebugDrawEnabled) pl->m_debugDrawNode->clear();
+        }
+        return false;
+    }
+}
 
 void update(PlayLayer* pl) {
     auto& c = Cfg::get();
     static bool s_drawn = false;
+    bool gd = !path::simulating() && gdHitboxes(pl, c.hitboxes);
     if (!c.hitboxes && !c.playerHitbox && !c.hitboxTrail && !c.hitborders && !noclip::flashing()) {
         if (s_drawn && g_node) g_node->clear();     // nothing on: no work at all after the first clear
         s_drawn = false;
@@ -580,7 +640,7 @@ void update(PlayLayer* pl) {
     // to the Geode log (a few times only) so a vanishing overlay can be traced
     static int s_errors = 0;
     try {
-        drawAll(pl, node, c);
+        drawAll(pl, node, c, gd);
     } catch (std::exception const& e) {
         node->clear();
         if (s_errors++ < 5) log::warn("[hitbox] drawing failed: {}", e.what());
@@ -590,7 +650,7 @@ void update(PlayLayer* pl) {
     }
 }
 
-static void drawAll(PlayLayer* pl, CCDrawNode* node, Cfg const& c) {
+static void drawAll(PlayLayer* pl, CCDrawNode* node, Cfg const& c, bool gd) {
     ensureCache(pl);
 
     // Hitborders and hitboxes are independent: turn both on to get the NaN look (merged danger area underneath,
@@ -603,15 +663,16 @@ static void drawAll(PlayLayer* pl, CCDrawNode* node, Cfg const& c) {
     }
 
     // noclip: for 0.1 s after every death the hitboxes show up (slightly see-through), even when they are off
-    bool flash = noclip::flashing();
-    if (c.hitboxes || flash) {
+    // (when GD draws the hitboxes itself, objects and player are already drawn by GD)
+    bool flash = noclip::flashing() && !gd;
+    if ((c.hitboxes && !gd) || flash) {
         float alpha = c.hitboxes ? 1.f : 0.6f;
         float x0, x1;
         viewRange(pl, x0, x1);
         forNear(x0, x1, [&](GameObject* obj) { drawObject(node, obj, alpha); });
     }
     // the player hitbox works on its own (no need to turn on "Show hitboxes")
-    if (c.playerHitbox || flash) {
+    if ((c.playerHitbox && !gd) || flash) {
         float alpha = c.playerHitbox ? 1.f : 0.6f;
         drawPlayer(node, pl->m_player1, alpha);
         if (pl->m_gameState.m_isDualMode) drawPlayer(node, pl->m_player2, alpha);

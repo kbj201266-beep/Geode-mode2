@@ -356,6 +356,7 @@ namespace {
             auto& c = Cfg::get();
             switch (m_tab) {
                 case Cheats:
+                    m_step = 25.f;
                     addToggle("Noclip", c.noclip);
                     addToggle("Safe mode (no save if tools used)", c.safeMode);
                     addToggle("Speedhack", c.speedhack);
@@ -363,6 +364,8 @@ namespace {
                     addToggle("Physical TPS (240+)", c.tpsBypass);
                     addSlider("TPS", &c.tps, nullptr, 240.f, 1000.f, "%.0f", true);
                     addToggle("Show TPS", c.showTps);
+                    addToggle("Autoclicker", c.autoclicker);
+                    addSlider("CPS (clicks / s)", &c.cps, nullptr, 1.f, 60.f, "%.1f", true);
                     break;
                 case Hitbox:
                     m_step = 26.f;
@@ -384,7 +387,7 @@ namespace {
                     addToggle("Layout mode", c.layoutMode);
                     addToggle("Practice music sync", c.practiceSync);
                     addToggle("Counter overlay", c.counterOverlay);
-                    addToggle("Window cue on screen", c.counterHud);
+                    addToggle("Window + Hz (bottom right)", c.counterHud);
                     addToggle("Window cue sound", c.counterSfx);
                     addSlider("Menu button size", &c.btnScale, nullptr, 0.3f, 1.2f, "%.2f");
                     text("drag the round button to move it", 0.f, m_y - 2.f, 0.3f, kMuted, m_content);
@@ -494,7 +497,8 @@ namespace {
             }
             m_y -= 26.f;
 
-            addButton("Copy Info", cw / 2.f, m_y, menu_selector(ToolkitMenu::onCopy), "GJ_button_04.png", 316);
+            addButton("Copy Info", cw * 0.27f, m_y, menu_selector(ToolkitMenu::onCopy), "GJ_button_04.png", 150);
+            addButton("My Sounds", cw * 0.75f, m_y, menu_selector(ToolkitMenu::onSounds), "GJ_button_04.png", 150);
             m_y -= 24.f;
 
             m_status = text("", 0.f, m_y, 0.28f, kAccent, m_content);
@@ -529,6 +533,12 @@ namespace {
                 m_swatches[b]->setColor({static_cast<GLubyte>((v >> 16) & 0xFF),
                                          static_cast<GLubyte>((v >> 8) & 0xFF), static_cast<GLubyte>(v & 0xFF)});
             }
+        }
+
+        // your own window sounds: the folder opens; put 1.wav 2.wav 3.wav 4.wav (or .ogg / .mp3) in it
+        void onSounds(CCObject*) {
+            counter::openSoundsFolder();
+            note("Put 1.wav 2.wav 3.wav 4.wav here (5f+ = sound 4, higher)");
         }
 
         // Record from the counter tab: the level restarts when you resume and your run is recorded
@@ -582,9 +592,15 @@ namespace {
             note(counter::startCounting());     // says exactly what happens (or why it cannot count)
             tick(0.f);
         }
+        // Stop: ends counting right away (the level restarts), or ends recording / bot playback
         void onCancel(CCObject*) {
-            if (counter::isCounting()) counter::cancelCounting();
-            else counter::setMode(counter::Mode::Disabled);      // also stops playback
+            if (counter::isCounting()) {
+                counter::cancelCounting();
+            } else {
+                bool any = counter::mode() != counter::Mode::Disabled;
+                counter::setMode(counter::Mode::Disabled);
+                note(any ? "Stopped" : "Nothing is running");
+            }
             tick(0.f);
         }
         void onChange(CCObject*) {

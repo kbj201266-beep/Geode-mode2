@@ -7,9 +7,10 @@
     X(hitboxes, false) X(playerHitbox, false) X(hitboxTrail, false) X(hitborders, false) \
     X(pathfinder, false) \
     X(layoutMode, false) X(practiceSync, false) \
-    X(counterHud, true) X(counterSfx, true) X(ignoreInputs, true) X(counterOverlay, true) X(saveOnFinish, true) X(counterList, false)
+    X(counterHud, true) X(counterSfx, true) X(ignoreInputs, true) X(counterOverlay, true) X(saveOnFinish, true) X(counterList, false) \
+    X(autoclicker, false)
 #define KT_FLOATS(X) \
-    X(speed, 1.f) X(tps, 240.f) X(hitFill, 0.18f) X(hitBorder, 1.5f) X(trailAlpha, 1.f) \
+    X(speed, 1.f) X(tps, 240.f) X(hitFill, 0.18f) X(hitBorder, 1.5f) X(trailAlpha, 1.f) X(cps, 10.f) \
     X(btnScale, 0.55f) X(btnX, 0.92f) X(btnY, 0.55f)
 // window counter colors (0xRRGGBB) for 1, 2, 3, 4, 5, 6, 7, 8, 9-12 and 13+ frames
 #define KT_INTS(X) X(trailLen, 90) X(pathLen, 90) \
@@ -30,6 +31,9 @@ struct Cfg {
     static Cfg& get();
     void load();
     void save() const;
+
+    // ticks per second the game runs at right now (240 unless Physical TPS is on)
+    float currentTps() const { return tpsBypass ? tps : 240.f; }
 
     // the 10 window colors as an array: index 0 = 1 frame ... 8 = 9-12 frames, 9 = 13+ frames
     int* windowColor(int bucket) {

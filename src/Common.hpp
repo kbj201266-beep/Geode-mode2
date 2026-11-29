@@ -11,6 +11,7 @@ namespace hitbox {
     void enter();              // new level: forget cached objects and nodes
     void update(PlayLayer*);   // draws hitboxes / borders / trail each frame
     void onTick(PlayLayer*);   // once per physics tick: adds one trail box
+    void onClick(PlayLayer*);  // a click / release: a dot on the yellow center line (hitborders)
     void reset();              // clears trail history (on every death / restart)
 }
 
@@ -29,6 +30,12 @@ namespace noclip {
     int deaths();              // how many times you "died" in this attempt
     bool flashing();           // a hit happened within the last 0.1 s (hitboxes flash)
     void reset();
+}
+
+// Autoclicker: clicks by itself at the chosen clicks per second while a level is being played
+namespace autoclick {
+    void onStep(GJBaseGameLayer*);   // once per physics tick
+    void reset();                    // new attempt: the button starts released
 }
 
 // Safe mode: an attempt in which any tool was used (noclip, speedhack, TPS, hitboxes, trail, hitborders,
@@ -147,6 +154,8 @@ namespace counter {
     std::string loadReplay();
     std::string deleteReplay();
     void openReplaysFolder();
+    void openSoundsFolder();     // your own window sounds: 1.wav, 2.wav, 3.wav, 4.wav (.ogg / .mp3 work too)
+    void playCue(int window);    // the sound of one window (custom file or built-in, higher pitch above 4f)
 }
 
 namespace view {

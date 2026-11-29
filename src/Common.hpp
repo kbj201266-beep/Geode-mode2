@@ -92,6 +92,10 @@ namespace counter {
         int window() const { return early + late + 1; }
         int relWindow() const { return relEarly + relLate + 1; }
     };
+    // Windows up to 24 frames are measured exactly and shown. 25 or more is a free input: like the reference it
+    // gets no ring, no sound, no list entry (counting stops searching once a window reaches 25).
+    constexpr int kMaxShownWindow = 24;
+    inline bool shownWindow(int w) { return w <= kMaxShownWindow; }
     struct Cue {                 // one counted press or release, as shown in the level
         int frame;
         int window;

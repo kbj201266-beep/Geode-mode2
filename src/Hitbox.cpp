@@ -485,20 +485,36 @@ namespace {
         }
     }
 
+    // the hitbox colors of the reference (NaN GD / the game's own debug draw): pure red, blue and green
+    const ccColor3B kHazardCol{255, 0, 0};
+    const ccColor3B kSolidCol{0, 0, 255};
+    const ccColor3B kOtherCol{0, 255, 0};
+
     void drawObject(CCDrawNode* n, GameObject* o, float alpha) {
         ccColor3B col;
         switch (kindOf(o)) {
-            case Kind::Hazard: col = {255, 40, 40}; break;       // spikes, saws: red
-            case Kind::Solid: col = {40, 110, 255}; break;       // blocks, slopes: blue
+            case Kind::Hazard: col = kHazardCol; break;          // spikes, saws: red
+            case Kind::Solid: col = kSolidCol; break;            // blocks, slopes: blue
             case Kind::Skip: return;
-            default: col = {80, 255, 120}; break;               // portals, pads, orbs, coins...: green
+            default: col = kOtherCol; break;                     // portals, pads, orbs, coins...: green
         }
         // Circles for round hazards, triangles for slopes, oriented boxes for rotated objects, else a rect.
         if (isCircle(o)) {
             poly(n, shapeOf(o), col, false, alpha);
         } else if (o->m_objectType == GameObjectType::Slope) {
-            if (o->m_slopeIsHazard) col = {255, 40, 40};
-            poly(n, shapeOf(o), col, false, alpha);
+            auto tri = shapeOf(o);
+            if (!o->m_slopeIsHazard) {
+                poly(n, tri, col, false, alpha);
+                return;
+            }
+            // spike slope (like the reference picture): the triangle in blue, the deadly slanted side in red
+            poly(n, tri, kSolidCol, false, alpha);
+            for (size_t i = 0; i < tri.size(); ++i) {
+                auto& a = tri[i];
+                auto& b = tri[(i + 1) % tri.size()];
+                if (std::fabs(a.x - b.x) > 0.5f && std::fabs(a.y - b.y) > 0.5f)
+                    n->drawSegment(a, b, std::max(1.f, Cfg::get().hitBorder * 1.3f), {1.f, 0.f, 0.f, alpha});
+            }
         } else if (o->m_orientedBox) {
             auto& c = o->m_orientedBox->m_corners;   // std::array<CCPoint, 4> in 2.2091
             poly(n, std::vector<CCPoint>(c.begin(), c.end()), col, false, alpha);
@@ -513,11 +529,11 @@ namespace {
         auto outer = p->getObjectRect();
         float bw = std::max(1.5f, Cfg::get().hitBorder * 1.6f);
         ccColor4F none{0.f, 0.f, 0.f, 0.f};
-        ccColor4F red{1.f, 0.1f, 0.1f, alpha};
+        ccColor4F red{1.f, 0.f, 0.f, alpha};
         auto o = corners(outer);
         n->drawPolygon(o.data(), 4, none, bw, red);
-        ccColor4F blueFill{0.1f, 0.35f, 1.f, std::clamp(Cfg::get().hitFill + 0.35f, 0.f, 1.f) * alpha};
-        ccColor4F blue{0.1f, 0.35f, 1.f, alpha};
+        ccColor4F blueFill{0.f, 0.f, 1.f, std::clamp(Cfg::get().hitFill + 0.35f, 0.f, 1.f) * alpha};
+        ccColor4F blue{0.f, 0.f, 1.f, alpha};
         auto i = corners(innerOf(outer));
         n->drawPolygon(i.data(), 4, blueFill, std::max(0.8f, bw * 0.6f), blue);
     }
@@ -530,7 +546,7 @@ namespace {
         if (t.empty()) return;
         ccColor4F none{0.f, 0.f, 0.f, 0.f};
         float a = std::clamp(Cfg::get().trailAlpha, 0.05f, 1.f);     // "Trail opacity" slider
-        ccColor4F red{1.f, 0.f, 0.f, a}, blue{0.f, 0.25f, 1.f, a};
+        ccColor4F red{1.f, 0.f, 0.f, a}, blue{0.f, 0.f, 1.f, a};
         float bw = std::max(0.3f, Cfg::get().hitBorder * 0.5f);
         for (auto const& b : t) {
             auto o = corners(b.outer);

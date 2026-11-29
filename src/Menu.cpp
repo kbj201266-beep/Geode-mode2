@@ -534,7 +534,7 @@ namespace {
         // 1 = 0-1f, 2 = 2f, 3 = 3f, 4 = 4f, 5 = 5-6f, 6 = 7-8f, 7 = 9-12f, 8 = 13-16f, 9 = 17+f
         void onSounds(CCObject*) {
             counter::openSoundsFolder();
-            note("1-4.wav = 0-1,2,3,4f. 5-9.wav optional (5-6..17+), else 4 higher");
+            note("Optional: 1.wav-9.wav replace the built-in sounds (0-1 ... 17+)");
         }
 
         // Record from the counter tab: the level restarts when you resume and your run is recorded

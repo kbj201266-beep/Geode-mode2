@@ -48,7 +48,9 @@ using namespace geode::prelude;
 namespace kt::counter {
 
 namespace {
-    constexpr int kMaxSide = 12;         // search at most 12 frames each way -> window up to 25f
+    // search up to 24 frames each way, but stop as soon as the window reaches 25 (25+ is not shown): every
+    // window of 24 frames or less is measured exactly. Before, at most 12 each way: windows above 12 were cut.
+    constexpr int kMaxSide = kMaxShownWindow;
     constexpr float kNoPos = -1e9f;
     constexpr size_t kMaxLines = 16;     // trial lines kept on screen for the current click
     constexpr int kCalib[3] = {0, 1, -1};   // frame offsets tried when the control run from a checkpoint fails
@@ -278,8 +280,10 @@ namespace {
         std::vector<Cue> out;
         for (size_t i = 0; i < s.results.size(); ++i) {
             auto& r = s.results[i];
-            if (r.counted) out.push_back({r.frame, r.window(), false, i < s.clickPos.size() ? s.clickPos[i] : CCPoint(kNoPos, kNoPos)});
-            if (r.relCounted && r.relFrame >= 0)
+            // 25+ frame windows (free inputs) get no ring, no sound and no entry
+            if (r.counted && shownWindow(r.window()))
+                out.push_back({r.frame, r.window(), false, i < s.clickPos.size() ? s.clickPos[i] : CCPoint(kNoPos, kNoPos)});
+            if (r.relCounted && r.relFrame >= 0 && shownWindow(r.relWindow()))
                 out.push_back({r.relFrame, r.relWindow(), true, i < s.relPos.size() ? s.relPos[i] : CCPoint(kNoPos, kNoPos)});
         }
         return out;
@@ -816,8 +820,17 @@ namespace {
                     case RelEarly: r.relEarly++; break;
                     default: r.relLate++; break;
                 }
-                s.off += (s.dir % 2 == 0) ? -1 : 1;
-                if (std::abs(s.off) > kMaxSide) nextSide();
+                bool over = s.dir <= DownLate ? !shownWindow(r.window()) : !shownWindow(r.relWindow());
+                if (over) {
+                    // 25 frames or more: a free input, its exact size does not matter (it is not shown).
+                    // Skip the rest of this window (the other side too) - saves a lot of counting time.
+                    if (s.dir == DownEarly) s.dir = DownLate;
+                    else if (s.dir == RelEarly) s.dir = RelLate;
+                    nextSide();
+                } else {
+                    s.off += (s.dir % 2 == 0) ? -1 : 1;
+                    if (std::abs(s.off) > kMaxSide) nextSide();
+                }
             } else {
                 nextSide();
             }
@@ -1277,7 +1290,7 @@ std::string summaryText() {
     std::vector<size_t> idx;
     float sum = 0.f;
     for (size_t i = 0; i < s.results.size(); ++i) {
-        if (!s.results[i].counted) continue;
+        if (!s.results[i].counted || !shownWindow(s.results[i].window())) continue;
         idx.push_back(i);
         sum += s.results[i].window();
     }
@@ -1305,8 +1318,14 @@ std::string infoText() {
         std::string note = i < s.notes.size() ? s.notes[i] : "";
         if (!r.counted && note.empty()) continue;
         o << "#" << (i + 1) << "  frame " << r.frame;
-        if (r.counted) o << "  click " << r.window() << "f (-" << r.early << " / +" << r.late << ")";
-        if (r.relCounted) o << "  release " << r.relWindow() << "f (-" << r.relEarly << " / +" << r.relLate << ")";
+        if (r.counted) {
+            if (shownWindow(r.window())) o << "  click " << r.window() << "f (-" << r.early << " / +" << r.late << ")";
+            else o << "  click 25f+ (free)";
+        }
+        if (r.relCounted) {
+            if (shownWindow(r.relWindow())) o << "  release " << r.relWindow() << "f (-" << r.relEarly << " / +" << r.relLate << ")";
+            else o << "  release 25f+ (free)";
+        }
         if (!note.empty()) o << "  [" << note << "]";
         o << "\n";
     }
@@ -1394,9 +1413,8 @@ void openReplaysFolder() {
 
 // ---------- window sounds ----------
 // The sound follows the same groups as the colors: 0-1, 2, 3, 4, 5-6, 7-8, 9-12, 13-16, 17+ frames.
-// Your own sounds: put 1.wav .. 4.wav (or .ogg / .mp3) into <save dir>/sounds for 0-1, 2, 3 and 4 frames.
-// The bigger groups play sound 4 higher (2 semitones per group: 5-6 = +2 ... 17+ = +10), or your own
-// 5.wav .. 9.wav when you put them there. Without your files the built-in sounds are used.
+// Built in: resources/sfx/cue_1.wav .. cue_9.wav (made by tools/gen_cues.ps1 to sound like the reference).
+// Your own sounds: 1.wav .. 9.wav (or .ogg / .mp3) in <save dir>/sounds replace them, one per group.
 namespace {
     asp::fs::Path soundsDir() {
         auto d = Mod::get()->getSaveDir();
@@ -1434,18 +1452,19 @@ void openSoundsFolder() {
 
 void playCue(int window) {
     int group = Cfg::windowGroup(window);       // 0 = 0-1f, 1 = 2f, 2 = 3f, 3 = 4f, 4 = 5-6f ... 8 = 17+f
-    // your own file for exactly this group (1.wav .. 9.wav) plays as it is
+    // 1) your own file for exactly this group (1.wav .. 9.wav) plays as it is
     std::string path = customSound(group + 1);
     float pitch = 1.f;
+    // 2) only your 4.wav for the bigger groups: it is raised like the reference (5-6 = +1 semitone, 7+ = +2)
+    if (path.empty() && group > 3) {
+        path = customSound(4);
+        if (!path.empty()) pitch = std::pow(2.f, (group == 4 ? 1 : 2) / 12.f);
+    }
+    // 3) the built-in sounds, one per group, made to sound like the reference video:
+    //    0-1 a low "thunk", 2 / 3 / 4 / 5-6 / 7+ a bell ding at -6 / -1 / 0 / +1 / +2 semitones
     if (path.empty()) {
-        // 0-1, 2, 3, 4 frames: sounds 1..4. Bigger groups: sound 4, two semitones higher per group.
-        int base = std::min(group + 1, 4);
-        if (group > 3) pitch = std::pow(2.f, (group - 3) * 2 / 12.f);
-        path = customSound(base);
-        if (path.empty()) {
-            auto name = "ding_" + std::to_string(base) + ".wav";
-            path = std::string(Mod::get()->expandSpriteName(name.c_str()));
-        }
+        auto name = "cue_" + std::to_string(group + 1) + ".wav";
+        path = std::string(Mod::get()->expandSpriteName(name.c_str()));
     }
     FMODAudioEngine::sharedEngine()->playEffect(path, pitch, 1.f, 1.f);
 }

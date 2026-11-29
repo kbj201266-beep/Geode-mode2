@@ -160,7 +160,10 @@ namespace {
         auto col = colorFor(c.window);
         auto& chunk = g_ringsCh.at(g_ringsRoot, c.pos.x);
         float r = c.release ? 6.f : 9.f;
-        donut(chunk.draw, c.pos, r, c.release ? 2.6f : 3.6f, c4(col, 0.95f));
+        float thick = c.release ? 2.6f : 3.6f;
+        // black edge outside and inside the colored ring (like the reference): a wider black ring underneath
+        donut(chunk.draw, c.pos, r, thick + 2.4f, {0.f, 0.f, 0.f, 1.f});
+        donut(chunk.draw, c.pos, r, thick, c4(col, 1.f));
         label(chunk.node, std::to_string(c.window), c.pos + ccp(-(r + 4.f), 0.f), c.release ? 0.3f : 0.4f, col, {1.f, 0.5f});
     }
 
@@ -278,11 +281,14 @@ namespace {
             ++counts[bucketOf(w)];
         };
         for (auto& r : counter::results()) {
-            ++total;
-            if (r.relFrame >= 0) ++total;
+            // 25+ frame windows (free inputs) are left out completely, like the reference
+            bool pressFree = r.counted && !counter::shownWindow(r.window());
+            bool relFree = r.relCounted && !counter::shownWindow(r.relWindow());
+            if (!pressFree) ++total;
+            if (r.relFrame >= 0 && !relFree) ++total;
             if (counting) {                 // while counting: every window finished so far
-                if (r.counted) add(r.window());
-                if (r.relCounted && r.relFrame >= 0) add(r.relWindow());
+                if (r.counted && !pressFree) add(r.window());
+                if (r.relCounted && r.relFrame >= 0 && !relFree) add(r.relWindow());
             }
         }
         if (!counting) {                    // while playing: only what you have reached in this attempt

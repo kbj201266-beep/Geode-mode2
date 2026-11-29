@@ -71,7 +71,7 @@ void onStep(GJBaseGameLayer* l) {
     float tps = c.currentTps();
     float cps = std::clamp(c.cps, 1.f, tps / 2.f);
     int period = std::max(2, static_cast<int>(std::lround(tps / cps)));
-    int frame = static_cast<int>(pl->m_gameState.m_currentProgress);
+    int frame = counter::tickOf(pl);        // real ticks (GD's progress counter goes up 2 per tick)
     bool want = (frame % period) < period / 2;
     if (want == g_down) return;
     g_down = want;

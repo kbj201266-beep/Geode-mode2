@@ -160,6 +160,10 @@ namespace counter {
     std::string loadReplay();
     std::string deleteReplay();
     void openReplaysFolder();
+    bool onEndAnimation();       // end animation / end screen while counting: blocked (true), counts as survived
+    bool holdAttempts();         // counting, its restart or the bot: the attempt counter must not go up
+    bool restartPending();       // the counter restarts the level on the next frame
+    int tickOf(GJBaseGameLayer* l);   // current physics tick (GD's progress counter goes up 2 per tick)
     void openSoundsFolder();     // your own window sounds: 1.wav .. 9.wav, one per group (.ogg / .mp3 work too)
     void playCue(int window);    // the sound of one window group (0-1, 2, 3, 4, 5-6, 7-8, 9-12, 13-16, 17+)
 }

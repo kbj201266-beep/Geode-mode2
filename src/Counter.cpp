@@ -117,6 +117,8 @@ namespace {
         Phase phase = Phase::Idle;
         bool needReset = false, trialDead = false, completed = false, injecting = false;
         bool restartAfter = false;           // put the player back at the level start on the next frame
+        bool quietRestart = false;           // that restart ends a count: it is not one of your attempts
+        bool ownReset = false;               // a reset done by the counter itself is running right now
         int stepFrame = 0;                   // frame number of the physics step being processed right now
         bool inStep = false;                 // inside a physics step right now (between beforeStep and afterStep)
         // clicks that came in between two physics steps: they belong to the NEXT step and get its frame there.
@@ -167,7 +169,31 @@ namespace {
 
     bool active() { return s.phase != Phase::Idle; }
     bool playing() { return s.mode == Mode::Playback && !s.macro.empty() && !active(); }
-    int rawFrame(GJBaseGameLayer* l) { return static_cast<int>(l->m_gameState.m_currentProgress); }
+    // GD's progress counter (m_currentProgress) goes up by 2 for every physics tick: every recording shows the
+    // player moving only on every second value. Before, the counter used it as "frames", so every shift was
+    // half a tick - a shift of 1 did nothing, every window came out about twice as big (often 25+, hidden).
+    // Now everything works in real ticks: progress / step. The step is measured while playing (2 at 240 TPS).
+    double g_progStep = 2.0;
+    int g_lastProg = -1;
+    int g_stepHist[16] = {2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2};
+    int g_stepIdx = 0;
+    int rawFrame(GJBaseGameLayer* l) {
+        return static_cast<int>(std::floor(static_cast<double>(l->m_gameState.m_currentProgress) / g_progStep + 0.5));
+    }
+    // once per physics step: how much the progress counter moves per tick
+    void learnStep(GJBaseGameLayer* l) {
+        int p = static_cast<int>(l->m_gameState.m_currentProgress);
+        if (g_lastProg >= 0 && p != g_lastProg) {
+            int d = p - g_lastProg;
+            if (d >= 1 && d <= 8) {           // not a reset / checkpoint jump
+                g_stepHist[g_stepIdx++ % 16] = d;
+                int sum = 0;
+                for (int v : g_stepHist) sum += v;
+                g_progStep = sum / 16.0;
+            }
+        }
+        g_lastProg = p;
+    }
     int frameOf(GJBaseGameLayer* l) { return rawFrame(l) + (s.phase != Phase::Idle ? s.frameShift : 0); }
     bool hasPos(CCPoint const& p) { return p.x > kNoPos / 2; }
 
@@ -368,6 +394,9 @@ namespace {
             o << ';';
         }
         o << '\n';
+        // 10: frames in this file are real physics ticks (files without this line used GD's progress counter,
+        //     2 per tick, and are converted when loaded)
+        o << "ticks\n";
         return o.str();
     }
 
@@ -394,7 +423,10 @@ namespace {
             else if (ch != '\r') cur += ch;
         }
         if (!cur.empty()) lines.push_back(cur);
-        while (lines.size() < 9) lines.emplace_back();
+        while (lines.size() < 10) lines.emplace_back();
+        // older files count frames with GD's progress counter (2 per tick): halve them. Their window results
+        // were measured in half ticks and are wrong, so they are dropped - count the replay again.
+        bool oldUnits = lines[9] != "ticks";
         // recorded path (replays from before v1.5 have none: they play with the per-click fix only)
         s.track.clear();
         {
@@ -418,6 +450,15 @@ namespace {
                 s.track.push_back(t);
                 pos = end + 1;
             }
+            if (oldUnits && !s.track.empty()) {
+                // one entry per progress value (every second one empty) -> one entry per tick
+                std::vector<S::TrackPt> ticks((s.track.size() + 1) / 2);
+                for (size_t j = 0; j < ticks.size(); ++j) {
+                    ticks[j] = s.track[2 * j];
+                    if (!ticks[j].p[0].ok && 2 * j + 1 < s.track.size()) ticks[j] = s.track[2 * j + 1];
+                }
+                s.track = std::move(ticks);
+            }
         }
         s.replayTps = 240;
         if (!lines[7].empty()) {
@@ -426,10 +467,10 @@ namespace {
         }
 
         s.macro.clear();
-        parse(lines[0], [](int f, int d, int p, int) { s.macro.push_back({f, d != 0, p != 0}); });
+        parse(lines[0], [&](int f, int d, int p, int) { s.macro.push_back({oldUnits ? (f + 1) / 2 : f, d != 0, p != 0}); });
         buildClicks();
         size_t i = 0;
-        parse(lines[1], [&](int f, int e, int l, int counted) {
+        if (!oldUnits) parse(lines[1], [&](int f, int e, int l, int counted) {
             if (i < s.results.size() && s.results[i].frame == f) {
                 s.results[i].early = e;
                 s.results[i].late = l;
@@ -445,7 +486,7 @@ namespace {
         s.path.clear();
         parsePts(lines[3], [](float x, float y) { s.path.push_back(CCPoint(x, y)); });
         size_t r = 0;
-        parse(lines[4], [&](int e, int l, int counted, int) {
+        if (!oldUnits) parse(lines[4], [&](int e, int l, int counted, int) {
             if (r < s.results.size()) {
                 s.results[r].relEarly = e;
                 s.results[r].relLate = l;
@@ -685,6 +726,7 @@ namespace {
         // The last trial left the player somewhere in the level (often past the end, where GD never
         // completes again because the counter swallowed it). Restart so the level can be played normally.
         s.restartAfter = true;
+        s.quietRestart = true;       // ... without adding an attempt
         s.msg = why;
         s.reached = false;
         s.lines.clear();
@@ -852,6 +894,8 @@ void onLevelEnter(PlayLayer* pl) {
     if (active()) stop("Stopped");
     s.levelName = (pl && pl->m_level) ? std::string(pl->m_level->m_levelName) : std::string();
     s.restartAfter = false;      // a fresh level is already at the start
+    s.quietRestart = s.ownReset = false;
+    g_lastProg = -1;
     s.armed = s.recording = false;
     if (s.mode == Mode::Record) {  // Record chosen before entering: start recording from this level's start
         s.armed = true;
@@ -913,6 +957,7 @@ void onStoreCheckpoint(PlayLayer* pl, CheckpointObject* cp) {
 void onLoadCheckpoint(PlayLayer*, CheckpointObject* cp) { s.practiceCp = active() ? nullptr : cp; }
 
 void beforeStep(GJBaseGameLayer* l) {
+    learnStep(l);
     int f = frameOf(l);
     s.stepFrame = f;
     s.inStep = true;
@@ -1027,6 +1072,22 @@ bool onDeath(PlayLayer* pl, GameObject* obj) {
     return true;
 }
 
+// The end of the level reached while counting (GD's end animation, the "complete" text / effect, the end
+// screen): it only means "survived". Before, only levelComplete was blocked - the end animation still ran
+// and queued an end screen every time a trial reached the end, so a pile of clear screens came up.
+bool onEndAnimation() {
+    if (!active()) return false;
+    s.completed = true;
+    return true;
+}
+
+// Counting, the restart after it and the bot do not add attempts: your attempt count stays as it was
+bool holdAttempts() { return active() || s.ownReset || playing(); }
+bool restartPending() { return s.restartAfter; }
+
+// the current physics tick (GD's progress counter / its step), for other tools that count in ticks
+int tickOf(GJBaseGameLayer* l) { return l ? rawFrame(l) : 0; }
+
 bool onComplete(PlayLayer*) {
     if (s.recording) {
         finishRecording(true);
@@ -1038,6 +1099,7 @@ bool onComplete(PlayLayer*) {
 
 // Called after every level reset AND every checkpoint load.
 void onReset(PlayLayer* pl) {
+    g_lastProg = -1;             // the progress counter jumped: the next step starts measuring again
     if (active()) {
         // after a checkpoint respawn the game's frame counter may not continue where the checkpoint was
         // taken: line our frames up with the checkpoint (plus the calibration offset of the control run)
@@ -1098,7 +1160,10 @@ void update(PlayLayer* pl) {
     if (s.restartAfter && !active()) {
         s.restartAfter = false;
         g_forceArm = s.armed;
+        s.ownReset = s.quietRestart;
+        s.quietRestart = false;
         pl->resetLevelFromStart();
+        s.ownReset = false;
         g_forceArm = false;
         return;
     }

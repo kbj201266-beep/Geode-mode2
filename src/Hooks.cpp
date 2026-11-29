@@ -17,10 +17,44 @@
 #include <Geode/modify/GradientTriggerObject.hpp>
 
 #include <chrono>
+#include <optional>
 
 using namespace geode::prelude;
 
 namespace {
+    // Your attempt counts while counting (backup to the updateAttempts hook): remembered when counting starts and
+    // put back when it is over, so the level's attempts, the "Attempt N" text and your total attempts stay as
+    // they were - however many times the counter restarted the level.
+    struct AttemptSave {
+        bool on = false;
+        int play = 0;                                  // PlayLayer::m_attempts ("Attempt N")
+        int stat = 0;                                  // total attempts statistic
+        std::optional<geode::SeedValueRSV> level;      // the level's own attempt count
+    };
+    AttemptSave g_att;
+    void trackAttempts(PlayLayer* pl, bool force = false) {
+        bool counting = kt::counter::isCounting();
+        auto gsm = GameStatsManager::sharedState();
+        if (counting && !g_att.on) {
+            g_att.on = true;
+            g_att.play = pl->m_attempts;
+            g_att.stat = gsm ? gsm->getStat("2") : 0;
+            g_att.level.reset();
+            if (pl->m_level) g_att.level = pl->m_level->m_attempts;
+        } else if (!counting && g_att.on && (force || !kt::counter::restartPending())) {
+            // (waits for the restart that ends the count, so that one is undone too)
+            g_att.on = false;
+            if (pl->m_attempts != g_att.play) {
+                pl->m_attempts = g_att.play;
+                if (pl->m_attemptLabel) pl->m_attemptLabel->setString(fmt::format("Attempt {}", g_att.play).c_str());
+            }
+            if (pl->m_level && g_att.level) pl->m_level->m_attempts = *g_att.level;
+            if (gsm) {
+                int now = gsm->getStat("2");
+                if (now != g_att.stat) gsm->incrementStat("2", g_att.stat - now);
+            }
+        }
+    }
     // true while the window counter runs many game steps inside one rendered frame: the overlays are then
     // drawn once after the burst instead of after every step
     bool g_fastForward = false;
@@ -117,6 +151,7 @@ class $modify(KtPlayLayer, PlayLayer) {
         kt::hud::attach(this);
         kt::layout::apply(this);
         kt::counter::onLevelEnter(this);
+        g_att = AttemptSave{};             // attempt backup belongs to one level only
         kt::safe::onAttemptStart(this, true);
         if (auto guard = LevelGuard::create(this)) this->addChild(guard);
         g_ready = this;
@@ -127,6 +162,9 @@ class $modify(KtPlayLayer, PlayLayer) {
 
     void onQuit() {
         kt::counter::cancelCounting();     // never leave the game running at counting speed
+        // quitting in the middle of a count: put the attempt counts back before the level is saved
+        if (g_ready == this && g_att.on) trackAttempts(this, true);
+        g_att = AttemptSave{};
         if (g_ready == this) leaveLevel();
         PlayLayer::onQuit();
     }
@@ -143,6 +181,7 @@ class $modify(KtPlayLayer, PlayLayer) {
         kt::path::update(this);
         kt::hitbox::update(this);
         kt::counter::update(this);
+        trackAttempts(this);                // after the counter: its last restart is already done
         kt::view::update(this);
         kt::hud::update(this);
     }
@@ -208,6 +247,35 @@ class $modify(KtPlayLayer, PlayLayer) {
         kt::counter::onLoadCheckpoint(this, cp);
         kt::counter::onReset(this);        // keeps the recording, cuts it back to the checkpoint frame
         kt::practice::sync(this);
+    }
+
+    // Counting, the restart after it and the bot never add attempts: your attempt count stays as it was.
+    void updateAttempts() {
+        if (kt::counter::holdAttempts()) return;
+        PlayLayer::updateAttempts();
+    }
+
+    // Reaching the end while counting only means "survived": no end animation, no complete text / effect and
+    // no end screen. Before, every trial that reached the end queued its own clear screen.
+    void playEndAnimationToPos(CCPoint pos) {
+        if (kt::counter::onEndAnimation()) return;
+        PlayLayer::playEndAnimationToPos(pos);
+    }
+    void playPlatformerEndAnimationToPos(CCPoint pos, bool instant) {
+        if (kt::counter::onEndAnimation()) return;
+        PlayLayer::playPlatformerEndAnimationToPos(pos, instant);
+    }
+    void showCompleteText() {
+        if (kt::counter::isCounting()) return;
+        PlayLayer::showCompleteText();
+    }
+    void showCompleteEffect() {
+        if (kt::counter::isCounting()) return;
+        PlayLayer::showCompleteEffect();
+    }
+    void showEndLayer() {
+        if (kt::counter::isCounting()) return;
+        PlayLayer::showEndLayer();
     }
 
     void levelComplete() {

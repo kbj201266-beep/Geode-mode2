@@ -32,7 +32,9 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
+#include <filesystem>
 #include <map>
 #include <sstream>
 #include <type_traits>
@@ -124,6 +126,10 @@ namespace {
         // over and only the last attempt was saved - usually a short one with a single click.
         std::vector<Input> best;
         int bestFrame = -1;
+
+        // TPS the replay was recorded at: frames only mean the same thing at the same TPS, so counting and
+        // playback switch the game to it
+        int replayTps = 240;
 
         // bot frame fix: the players' state at the start of the current step (taken once per frame)
         struct Snap { float x = 0.f, y = 0.f, rot = 0.f; double yv = 0.0; bool ok = false; };
@@ -310,7 +316,24 @@ namespace {
             }
         }
         o << '\n';
+        // 8: TPS the replay was recorded at
+        o << s.replayTps << '\n';
         return o.str();
+    }
+
+    int currentTpsInt() { return static_cast<int>(std::lround(Cfg::get().currentTps())); }
+
+    // counting / playback run at the TPS the replay was recorded at (a window of 3 ticks at 360 TPS is not the
+    // same as 3 ticks at 240 TPS). Returns a short note when the TPS was switched.
+    std::string applyReplayTps() {
+        int want = std::clamp(s.replayTps, 240, 2000);
+        if (want == currentTpsInt()) return "";
+        auto& c = Cfg::get();
+        c.tpsBypass = want != 240;
+        c.tps = static_cast<float>(want);
+        c.save();
+        log::info("[counter] TPS switched to {} (the replay was recorded at that TPS)", want);
+        return " (TPS set to " + std::to_string(want) + ", like the recording)";
     }
 
     void decode(std::string const& text) {
@@ -321,7 +344,12 @@ namespace {
             else if (ch != '\r') cur += ch;
         }
         if (!cur.empty()) lines.push_back(cur);
-        while (lines.size() < 7) lines.emplace_back();
+        while (lines.size() < 8) lines.emplace_back();
+        s.replayTps = 240;
+        if (!lines[7].empty()) {
+            int t = 0;
+            if (std::sscanf(lines[7].c_str(), "%d", &t) == 1 && t >= 240 && t <= 2000) s.replayTps = t;
+        }
 
         s.macro.clear();
         parse(lines[0], [](int f, int d, int p, int) { s.macro.push_back({f, d != 0, p != 0}); });
@@ -461,6 +489,7 @@ namespace {
         buildClicks();
         buildCues();
         s.path.clear();
+        s.replayTps = currentTpsInt();       // recorded at this TPS
         selectLevelReplay();
         autosave();
         syncTrial();
@@ -848,12 +877,8 @@ void beforeStep(GJBaseGameLayer* l) {
             s.lastCue = static_cast<int>(s.cueCursor);
             ++s.cueCursor;
             if (c.frame != f) continue;
-            if (Cfg::get().counterHud) hud::flash(std::to_string(c.window) + "f");
-            if (Cfg::get().counterSfx) {
-                auto name = "ding_" + std::to_string(std::min(c.window, 12)) + ".wav";
-                FMODAudioEngine::sharedEngine()->playEffect(
-                    std::string(Mod::get()->expandSpriteName(name.c_str())), 1.f, 1.f, 1.f);
-            }
+            // the window number is shown bottom right (with the Hz you need, see View.cpp), not in the middle
+            if (Cfg::get().counterSfx) playCue(c.window);
         }
     }
 }
@@ -992,6 +1017,7 @@ void setMode(Mode m) {
         s.msg = "Resume the game - the level restarts and recording begins";
     } else if (m == Mode::Playback) {
         if (s.macro.empty()) loadSelected();     // after a restart of the game nothing is in memory yet
+        applyReplayTps();                        // play at the TPS it was recorded at
         syncTrial();
         auto pl = PlayLayer::get();
         syncCursor(pl ? frameOf(pl) : 0);
@@ -1066,9 +1092,11 @@ std::string startCounting() {
     s.t0 = std::chrono::steady_clock::now();
     s.msg = "Counting";
     ++s.version;
-    log::info("[counter] count started: \"{}\", {} inputs, {} clicks", currentName(), s.macro.size(), nc);
-    return "Counting " + std::to_string(nc) + " clicks of \"" + currentName() +
-           "\" - close the menu and resume";
+    std::string tpsNote = applyReplayTps();     // count at the TPS the replay was recorded at
+    log::info("[counter] count started: \"{}\", {} inputs, {} clicks, {} TPS", currentName(), s.macro.size(), nc,
+              currentTpsInt());
+    return "Counting " + std::to_string(nc) + " clicks of \"" + currentName() + "\"" + tpsNote +
+           " - close the menu and resume";
 }
 
 // counting no longer speeds up time (that only made each frame take bigger steps); Hooks.cpp instead runs
@@ -1112,9 +1140,8 @@ std::string statusText() {
 std::string macroInfo() {
     std::string state = s.recording ? "Recording" : s.mode == Mode::Playback ? "Playing"
                       : active() ? "Counting" : "Loaded";
-    auto& c = Cfg::get();
-    int tps = c.tpsBypass ? static_cast<int>(c.tps) : 240;
-    return state + "  -  " + std::to_string(s.macro.size()) + " inputs at " + std::to_string(tps) + " TPS";
+    return state + "  -  " + std::to_string(s.macro.size()) + " inputs, recorded at " +
+           std::to_string(s.replayTps) + " TPS";
 }
 
 std::string summaryText() {
@@ -1194,6 +1221,7 @@ std::string newReplay(std::string const& rawName) {
     s.clickPos.clear(); s.relPos.clear(); s.path.clear(); s.downToClick.clear(); s.relToClick.clear();
     s.cueCursor = 0;
     s.lastCue = -1;
+    s.replayTps = currentTpsInt();
     syncTrial();
     s.cursor = 0;
     ++s.version;
@@ -1233,6 +1261,57 @@ std::string deleteReplay() {
 
 void openReplaysFolder() {
     (void)utils::file::openFolder(replaysDir());
+}
+
+// ---------- window sounds ----------
+// Your own sounds: put 1.wav, 2.wav, 3.wav and 4.wav (or .ogg / .mp3) into <save dir>/sounds. A window of 5 frames
+// or more plays sound 4 one semitone higher per extra frame. Without your files the built-in sounds are used.
+namespace {
+    asp::fs::Path soundsDir() {
+        auto d = Mod::get()->getSaveDir();
+        d /= "sounds";
+        (void)utils::file::createDirectoryAll(d);
+        return d;
+    }
+    // full path of your sound n (1..4), or "" when there is none
+    std::string customSound(int n) {
+        static std::string cache[5];
+        static bool looked[5] = {};
+        static auto lastLook = std::chrono::steady_clock::now();
+        // look again every few seconds, so files added while the game runs are picked up
+        if (std::chrono::steady_clock::now() - lastLook > std::chrono::seconds(5)) {
+            for (auto& l : looked) l = false;
+            lastLook = std::chrono::steady_clock::now();
+        }
+        if (n < 1 || n > 4) return "";
+        if (!looked[n]) {
+            looked[n] = true;
+            cache[n].clear();
+            for (char const* ext : {".wav", ".ogg", ".mp3"}) {
+                auto p = soundsDir();
+                p /= (std::to_string(n) + ext);
+                if (std::filesystem::exists(std::filesystem::path(p.string()))) { cache[n] = p.string(); break; }
+            }
+        }
+        return cache[n];
+    }
+}
+
+void openSoundsFolder() {
+    (void)utils::file::openFolder(soundsDir());
+}
+
+void playCue(int window) {
+    int w = std::max(1, window);
+    int base = std::min(w, 4);
+    // above 4 frames: the 4 frame sound, one semitone higher for every extra frame
+    float pitch = w > 4 ? std::pow(2.f, (w - 4) / 12.f) : 1.f;
+    std::string path = customSound(base);
+    if (path.empty()) {
+        auto name = "ding_" + std::to_string(base) + ".wav";
+        path = std::string(Mod::get()->expandSpriteName(name.c_str()));
+    }
+    FMODAudioEngine::sharedEngine()->playEffect(path, pitch, 1.f, 1.f);
 }
 
 } // namespace kt::counter

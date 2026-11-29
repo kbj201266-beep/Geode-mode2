@@ -19,7 +19,10 @@
 //                 A shift "works" if the player survives until the NEXT click. window = early + late + 1.
 //                 The respawn goes through the game's own practice respawn (resetLevel with our checkpoint),
 //                 so every object, orb, trigger and moving block is reset exactly like a real respawn.
-//              3) when done, the level restarts from the beginning.
+//              3) when done, the level restarts from the beginning and the bot plays the replay (Playback).
+//   The first run follows the recording (its recorded path, or the frame fixes of older replays), so a replay
+//   recorded in practice mode is counted to the end; a trial follows it only until just before the input
+//   it tests. A click that cannot be reproduced is skipped ("?") and counting goes on with the next one.
 //   Speed: while counting, the game is stepped as many times per rendered frame as fit into ~14 ms (only one
 //   picture is drawn per frame), so counting runs as fast as the device allows.
 //  - Play:     while you (or the bot) play, every click / release shows its window one by one as you reach it.
@@ -32,6 +35,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -144,6 +148,14 @@ namespace {
         std::vector<Input> trial;           // what is injected (macro for playback, shifted macro for counting)
         size_t cursor = 0;
         int checkFrame = 0;
+        // Counting follows the recording (recorded path / frame fixes) on every frame before this one. The first
+        // run (baseline) follows it all the way, a trial only until just before the input it tests. Before, the
+        // counter replayed the inputs with raw physics: a replay recorded in practice mode drifts a little at every
+        // respawn, died somewhere in the middle, and nothing after that point was ever counted.
+        int fixUntil = 0;
+        int lastInputFrame = 0;              // frame of the replay's last input
+        bool canFix = false;                 // the replay has a recorded path or frame fixes
+        int glitches = 0;                    // deaths the baseline passed because the recording passed there
         int k = 0, dir = 0, off = 0;
         int limit = 0;                       // clicks that can be counted (all, or those before the replay dies)
         int deathFrame = 0;
@@ -192,6 +204,23 @@ namespace {
         p->setRotation(in.rot);
         p->m_yVelocity = in.yv;
     }
+    // put the players where the recording had them at tick f (replays recorded with v1.5 or newer)
+    void placeFromTrack(GJBaseGameLayer* l, int f) {
+        if (f < 0 || static_cast<size_t>(f) >= s.track.size()) return;
+        auto& t = s.track[f];
+        auto put = [](PlayerObject* p, S::Snap const& sn) {
+            if (!p || !sn.ok) return;
+            CCPoint pos(sn.x, sn.y);
+            p->m_position = pos;
+            p->setPosition(pos);
+            p->setRotation(sn.rot);
+            p->m_yVelocity = sn.yv;
+        };
+        put(l->m_player1, t.p[0]);
+        if (l->m_gameState.m_isDualMode) put(l->m_player2, t.p[1]);
+    }
+    // counting: this frame still follows the recording (see fixUntil)
+    bool fixedNow(int f) { return active() && f < s.fixUntil; }
 
     void syncTrial() { s.trial = s.macro; }
     void syncCursor(int frame) {
@@ -569,9 +598,15 @@ namespace {
         s.trial = s.macro;
         if (click < 0) {
             s.checkFrame = (s.macro.empty() ? 0 : s.macro.back().frame) + kSurvive + 10;
+            s.fixUntil = INT_MAX;            // the baseline follows the recording the whole way
             return true;
         }
         auto& c = s.clicks[click];
+        // a trial follows the recording only until its checkpoint frame / the earliest press it tries; from
+        // there on the physics run free, so the shifted input really decides whether the player survives.
+        // (A trial that starts at a checkpoint never follows it at all, see update().)
+        s.fixUntil = s.macro[c.down].frame;
+        if (click < static_cast<int>(s.cpFrame.size())) s.fixUntil = std::min(s.fixUntil, s.cpFrame[click]);
         if (side == Control) {               // unchanged inputs from this click's checkpoint
             s.checkFrame = c.checkFrame;
             return true;
@@ -596,6 +631,7 @@ namespace {
         for (size_t i = 1; i < s.trial.size(); ++i) {
             if (s.trial[i].frame < s.trial[i - 1].frame) return false;
         }
+        s.fixUntil = std::min(s.fixUntil, s.trial[c.down].frame);
         s.checkFrame = c.checkFrame;
         return true;
     }
@@ -641,6 +677,7 @@ namespace {
         Notification::create(why.c_str(), NotificationIcon::Info, 3.f)->show();
         s.phase = Phase::Idle;       // the counting speed ends with the phase (see speedFactor)
         s.needReset = false;
+        s.fixUntil = 0;
         // The last trial left the player somewhere in the level (often past the end, where GD never
         // completes again because the counter swallowed it). Restart so the level can be played normally.
         s.restartAfter = true;
@@ -661,8 +698,14 @@ namespace {
         int fb = s.fallbacks, br = s.broken;
         std::string extra;
         if (fb) extra += ", " + std::to_string(fb) + " via restart";
-        if (br) extra += ", " + std::to_string(br) + " not reproducible";
-        stop("Done - " + std::to_string(s.limit - br) + " clicks counted" + extra);
+        if (br) extra += ", " + std::to_string(br) + " skipped";
+        stop("Done - " + std::to_string(s.limit - br) + " clicks counted" + extra + " - bot plays it now");
+        // the bot plays the counted replay right away: the level restarts from the start (stop() asked for it)
+        // and Playback shows every window one by one, with its sound
+        s.mode = Mode::Playback;
+        s.cursor = 0;
+        s.msg = "Done - Playback on";
+        log::info("[counter] counting done: Playback switched on");
         FMODAudioEngine::sharedEngine()->playEffect(std::string("ding_9.wav"_spr), 1.f, 1.f, 1.f);
     }
 
@@ -704,7 +747,8 @@ namespace {
             }
             int made = 0;
             for (auto cp : s.cps) if (cp) ++made;
-            log::info("[counter] baseline: {} of {} checkpoints made", made, s.cps.size());
+            log::info("[counter] baseline: {} of {} checkpoints made, followed the recording ({}), {} hits passed",
+                      made, s.cps.size(), s.canFix ? "path / frame fixes" : "no fixes in this replay", s.glitches);
             s.phase = Phase::Trial;
             s.k = 0; s.dir = Control; s.off = 0; s.calibIdx = 0;
         } else if (s.dir == Control) {
@@ -871,20 +915,8 @@ void beforeStep(GJBaseGameLayer* l) {
             s.track[f].p[1] = s.snap[1];
         }
     }
-    // bot playback: the player is put exactly where the recording had it at this tick
-    if (playing() && f >= 0 && static_cast<size_t>(f) < s.track.size()) {
-        auto& t = s.track[f];
-        auto put = [](PlayerObject* p, S::Snap const& sn) {
-            if (!p || !sn.ok) return;
-            CCPoint pos(sn.x, sn.y);
-            p->m_position = pos;
-            p->setPosition(pos);
-            p->setRotation(sn.rot);
-            p->m_yVelocity = sn.yv;
-        };
-        put(l->m_player1, t.p[0]);
-        if (l->m_gameState.m_isDualMode) put(l->m_player2, t.p[1]);
-    }
+    // bot playback, and counting up to fixUntil: the player is put exactly where the recording had it at this tick
+    if (playing() || (fixedNow(f) && !s.needReset)) placeFromTrack(l, f);
     if (!s.pendingRec.empty()) {
         if (s.recording) for (auto& [down, p1] : s.pendingRec) s.macro.push_back(recordedInput(f, down, p1));
         s.pendingRec.clear();
@@ -934,9 +966,10 @@ void beforeStep(GJBaseGameLayer* l) {
                     s.relMatters[ci] = p->m_isShip || p->m_isDart || p->m_isRobot;
                 }
             }
-            // bot playback (not counting - counting must keep the physics of the shifted inputs): put the
-            // player exactly where the recording had it, so the run can never drift away from the recording
-            if (!active() && in.fix) applyFix(in.p1 ? l->m_player1 : l->m_player2, in);
+            // bot playback, and counting before fixUntil (never at or after the input being tested - that one
+            // must keep its own physics): put the player exactly where the recording had it, so the run can
+            // never drift away from the recording
+            if (in.fix && (!active() || fixedNow(f))) applyFix(in.p1 ? l->m_player1 : l->m_player2, in);
             l->handleButton(in.down, 1, in.p1);
         }
         s.injecting = false;
@@ -958,6 +991,15 @@ void beforeStep(GJBaseGameLayer* l) {
 bool onDeath(PlayLayer* pl, GameObject* obj) {
     if (!active()) return false;
     if (s.reached || s.needReset) return true;     // already decided: deaths after the check frame do not count
+    // The baseline follows the recording. A hit before the replay's last input happens where the recording
+    // itself went on (a practice-mode respawn seam or a tiny drift): keep going, so the count reaches the end
+    // of the level. A hit after the last input is a real end of the replay and is handled as before.
+    if (s.phase == Phase::Baseline && s.canFix && s.stepFrame <= s.lastInputFrame) {
+        if (s.glitches++ < 5)
+            log::info("[counter] baseline: touched obj {} at frame {} - the recording passed here, continuing",
+                      obj ? obj->m_objectID : -1, s.stepFrame);
+        return true;
+    }
     if (!s.trialDead) {
         // The death belongs to the physics step that was just processed (stepFrame). The game's frame counter
         // has already moved on by then: before, the death was stamped one frame too late, so "survive until the
@@ -1053,6 +1095,8 @@ void update(PlayLayer* pl) {
         bool useCp = s.phase == Phase::Trial && s.k < static_cast<int>(s.cps.size()) && s.cps[s.k] &&
                      (s.cpOk[s.k] == -1 || s.cpOk[s.k] == 1);
         if (useCp) {
+            // the checkpoint was taken on the recorded path already: from here the physics run free
+            s.fixUntil = 0;
             // a real practice respawn at OUR checkpoint: resetLevel resets the whole level (orbs, triggers,
             // moving objects...) and then loads the last checkpoint - exactly what happens when you die
             s.pendingCp = s.cpAt[s.k];
@@ -1167,6 +1211,10 @@ std::string startCounting() {
     s.limit = static_cast<int>(s.clicks.size());
     s.deathFrame = 0;
     s.restartAfter = false;
+    s.lastInputFrame = s.macro.back().frame;
+    s.canFix = !s.track.empty();
+    for (auto& in : s.macro) if (in.fix) s.canFix = true;
+    s.glitches = 0;
     s.phase = Phase::Baseline;
     makeTrial(-1, 0, DownEarly);
     s.needReset = true;

@@ -8,7 +8,7 @@
 using namespace geode::prelude;
 
 // Noclip: accuracy (ticks without a hit), deaths (every time you run INTO something - staying inside a spike is
-// one death, not one per tick), and on every death the hitboxes flash for 0.1 s and the screen flashes red.
+// one death, not one per tick), and on every death the screen flashes red.
 namespace kt::noclip {
 namespace {
     int g_steps = 0, g_bad = 0, g_deaths = 0;
@@ -97,14 +97,37 @@ namespace {
     }
 }
 
+// Auto Safe Mode: once a tool was on during an attempt, the attempt stays unsaved even if you turn the tool
+// off again (noclip to the middle, then off = still not saved). Only a new attempt starts clean.
 void check(PlayLayer* pl) {
     if (!pl) return;
     if (!g_tainted) {
         if (!Cfg::get().safeMode || !toolsOn()) return;
         g_tainted = true;
-        log::info("[safe] a tool is on: this attempt will not be saved");
     }
     pl->m_isTestMode = true;
+}
+
+std::string toolsOnList() {
+    auto& c = Cfg::get();
+    std::string s;
+    auto add = [&](bool on, char const* name) {
+        if (!on) return;
+        if (!s.empty()) s += ", ";
+        s += name;
+    };
+    add(c.noclip, "Noclip");
+    add(c.speedhack && c.speed != 1.f, "Speedhack");
+    add(c.tpsBypass && c.tps != 240.f, "Physical TPS");
+    add(c.autoclicker, "Autoclicker");
+    add(c.hitboxes, "Hitboxes");
+    add(c.playerHitbox, "Player hitbox");
+    add(c.hitboxTrail, "Hitbox trail");
+    add(c.hitborders, "Hitborders");
+    add(c.pathfinder, "Pathfinder");
+    add(c.layoutMode, "Layout mode");
+    add(counter::botPlaying(), "Bot playback");
+    return s;
 }
 
 void onAttemptStart(PlayLayer* pl, bool newLevel) {

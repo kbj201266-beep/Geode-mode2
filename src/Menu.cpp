@@ -41,9 +41,10 @@ namespace {
     // ---------------------------------------------------------------- name prompt (New replay)
     class NamePrompt : public FLAlertLayer {
     public:
-        static NamePrompt* create(std::function<void(std::string const&)> cb) {
+        static NamePrompt* create(std::function<void(std::string const&)> cb, std::string const& name = "") {
             auto r = new NamePrompt();
             r->m_cb = std::move(cb);
+            r->m_default = name;
             if (r->setup()) { r->autorelease(); return r; }
             CC_SAFE_DELETE(r);
             return nullptr;
@@ -51,6 +52,7 @@ namespace {
 
     private:
         std::function<void(std::string const&)> m_cb;
+        std::string m_default;             // the level's name, already filled in
         TextInput* m_input = nullptr;
 
         bool setup() {
@@ -83,8 +85,9 @@ namespace {
 
             m_input = TextInput::create(230.f, "Replay name");
             m_input->setPosition(c + ccp(0.f, 8.f));
-            m_input->setMaxCharCount(24);
-            m_input->setFilter("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 _-");
+            m_input->setMaxCharCount(32);
+            m_input->setFilter("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 _-()");
+            if (!m_default.empty()) m_input->setString(m_default);
             m_mainLayer->addChild(m_input, 5);
 
             auto cancel = CCMenuItemSpriteExtra::create(
@@ -358,7 +361,7 @@ namespace {
                 case Cheats:
                     m_step = 25.f;
                     addToggle("Noclip", c.noclip);
-                    addToggle("Safe mode (no save if tools used)", c.safeMode);
+                    addToggle("Auto Safe Mode", c.safeMode);
                     addToggle("Speedhack", c.speedhack);
                     addSlider("Speed", &c.speed, nullptr, 0.01f, 10.f, "%.2f", true);
                     addToggle("Physical TPS (240+)", c.tpsBypass);
@@ -449,7 +452,7 @@ namespace {
         // then the replay card, the window colors (tap one to change it), status and results.
         void buildCounter() {
             float cw = contentW();
-            text("1. Record: resume and play   2. Count: resume and wait", 0.f, m_y + 2.f, 0.24f, kMuted, m_content);
+            text("1. Record (practice mode = whole level)   2. Count", 0.f, m_y + 2.f, 0.24f, kMuted, m_content);
             m_y -= 22.f;
             addButton("Record", cw / 6.f, m_y, menu_selector(ToolkitMenu::onRecord), "GJ_button_02.png", 96);
             addButton("Count", cw / 2.f, m_y, menu_selector(ToolkitMenu::onCount), "GJ_button_01.png", 96);
@@ -470,7 +473,8 @@ namespace {
             addButton("Change", cw - 26.f, m_y, menu_selector(ToolkitMenu::onChange), "GJ_button_04.png", 56);
             m_y -= 32.f;
 
-            m_step = 26.f;
+            m_step = 24.f;
+            addToggle("Show Rings (circles with the window)", Cfg::get().counterOverlay);
             addToggle("Show Results List", Cfg::get().counterList);
 
             // window colors: 1 2 3 4 5 6 7 8 9-12 13+ frames - tap a color to change it
@@ -505,15 +509,6 @@ namespace {
             m_summary = text("", 0.f, m_y - 11.f, 0.24f, kText, m_content);
             m_summary->setAnchorPoint({0.f, 1.f});
 
-            // other mods that hook the same game functions: say to turn their gameplay features off
-            auto loaded = [](char const* id) { return Loader::get()->isModLoaded(id); };
-            std::string others;
-            if (loaded("peony.silicate")) others += "Silicate ";
-            if (loaded("thesillydoggo.qolmod")) others += "QOLMod ";
-            if (!others.empty()) {
-                text(others + "installed: turn their noclip / speedhack / bot off while counting", 0.f, -H + 46.f,
-                     0.2f, kMuted, m_content);
-            }
         }
 
         // tap a window color: it switches to the next color of the palette
@@ -576,7 +571,9 @@ namespace {
         void onPrev(CCObject*) { counter::selectReplay(-1); tick(0.f); }
         void onNext(CCObject*) { counter::selectReplay(1); tick(0.f); }
         void onNew(CCObject*) {
-            NamePrompt::create([](std::string const& n) { note(counter::newReplay(n)); });
+            // the level's name is filled in ("Level", or "Level (1)" ... if it is taken)
+            NamePrompt::create([](std::string const& n) { note(counter::newReplay(n)); },
+                               PlayLayer::get() ? counter::suggestedReplayName() : std::string());
         }
         void onSave(CCObject*) { note(counter::saveReplay()); }
         void onLoad(CCObject*) { note(counter::loadReplay()); }

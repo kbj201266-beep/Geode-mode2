@@ -35,6 +35,19 @@ namespace {
 
     int g_steps = 0;          // physics steps run so far (to see whether a counting burst moved the game at all)
     int g_idleBursts = 0;     // counting bursts in a row that ran no physics step
+    int g_warnIn = -1;        // frames until the "tools are on" warning for someone else's level (-1 = none)
+
+    // Entering someone else's level (online / main levels, not your own editor levels) with tools on: the game
+    // pauses and a warning with an OK button says which tools are on and whether the run can be saved.
+    void cheatWarning(PlayLayer* pl) {
+        auto tools = kt::safe::toolsOnList();
+        if (tools.empty()) return;
+        if (!pl->m_isPaused && !pl->m_hasCompletedLevel) pl->pauseGame(false);
+        std::string text = "These tools are on:\n<cy>" + tools + "</c>\n\n";
+        if (Cfg::get().safeMode) text += "Auto Safe Mode is on: <cg>this run will NOT be saved</c> (no new best, no completion).";
+        else text += "<cr>Auto Safe Mode is OFF</c> - this run could be saved with cheats!";
+        FLAlertLayer::create(nullptr, "Warning", text, "OK", nullptr)->show();
+    }
 
     // everything that holds pointers into a level lets go of them while that level still exists
     void leaveLevel() {
@@ -108,6 +121,8 @@ class $modify(KtPlayLayer, PlayLayer) {
         if (auto guard = LevelGuard::create(this)) this->addChild(guard);
         g_ready = this;
         g_idleBursts = 0;
+        // someone else's level: warn about tools a moment after it is on screen
+        g_warnIn = (m_level && m_level->m_levelType != GJLevelType::Editor) ? 20 : -1;
     }
 
     void onQuit() {
@@ -121,6 +136,7 @@ class $modify(KtPlayLayer, PlayLayer) {
         if (g_ready != this) return;        // level still loading / already left: touch nothing
         kt::safe::check(this);
         if (g_fastForward) return;          // counting burst: drawn once afterwards
+        if (g_warnIn > 0 && --g_warnIn == 0) cheatWarning(this);
         kt::layout::refresh(this);          // layout mode switched in the menu: applied right away
         // pathfinder first: it borrows level objects for its preview and puts them back, so the hitboxes /
         // hitborders are drawn from the restored level
@@ -150,7 +166,22 @@ class $modify(KtPlayLayer, PlayLayer) {
             kt::noclip::onHit();
             return;
         }
+        // Auto Safe Mode, second guard: a death in an attempt that used tools never changes your best
+        if (kt::safe::tainted() && m_level) {
+            auto normal = m_level->m_normalPercent;
+            auto newNormal = m_level->m_newNormalPercent2;
+            PlayLayer::destroyPlayer(player, obj);
+            m_level->m_normalPercent = normal;
+            m_level->m_newNormalPercent2 = newNormal;
+            return;
+        }
         PlayLayer::destroyPlayer(player, obj);
+    }
+
+    // no "New Best" popup for an attempt that used tools
+    void showNewBest(bool newReward, int orbs, int diamonds, bool demonKey, bool noRetry, bool noTitle) {
+        if (kt::safe::tainted()) return;
+        PlayLayer::showNewBest(newReward, orbs, diamonds, demonKey, noRetry, noTitle);
     }
 
     void resetLevel() {

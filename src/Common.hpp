@@ -44,6 +44,7 @@ namespace safe {
     void onAttemptStart(PlayLayer*, bool newLevel);   // level entered / restarted / respawned
     void check(PlayLayer*);                           // every frame and before a completion
     bool tainted();                                   // this attempt will not be saved
+    std::string toolsOnList();                        // the tools that are on now ("" = none)
 }
 
 namespace speed {
@@ -150,6 +151,7 @@ namespace counter {
     std::string currentName();
     void selectReplay(int delta);
     std::string newReplay(std::string const& name);
+    std::string suggestedReplayName();   // "Level", or "Level (1)", "Level (2)" ... if that name is taken
     std::string saveReplay();
     std::string loadReplay();
     std::string deleteReplay();

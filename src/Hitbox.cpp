@@ -27,7 +27,6 @@ namespace {
     std::deque<TrailBox> g_trail1, g_trail2;
     std::deque<CCPoint> g_center1, g_center2;
     std::deque<CCPoint> g_clicks;      // where the clicks / releases happened (dots on the yellow line)
-    bool g_gdDraw = false;             // this mod switched GD's own hitbox drawing on in the current level
     constexpr char const* kNodeId = "kt-hitbox-node";
 
     // Every object that has a hitbox is shown: hazards (spikes, saws) red, blocks / slopes blue, everything
@@ -496,15 +495,15 @@ namespace {
         }
         // Circles for round hazards, triangles for slopes, oriented boxes for rotated objects, else a rect.
         if (isCircle(o)) {
-            poly(n, shapeOf(o), col, true, alpha);
+            poly(n, shapeOf(o), col, false, alpha);
         } else if (o->m_objectType == GameObjectType::Slope) {
             if (o->m_slopeIsHazard) col = {255, 40, 40};
-            poly(n, shapeOf(o), col, true, alpha);
+            poly(n, shapeOf(o), col, false, alpha);
         } else if (o->m_orientedBox) {
             auto& c = o->m_orientedBox->m_corners;   // std::array<CCPoint, 4> in 2.2091
-            poly(n, std::vector<CCPoint>(c.begin(), c.end()), col, true, alpha);
+            poly(n, std::vector<CCPoint>(c.begin(), c.end()), col, false, alpha);
         } else {
-            poly(n, corners(o->getObjectRect()), col, true, alpha);
+            poly(n, corners(o->getObjectRect()), col, false, alpha);
         }
     }
 
@@ -574,7 +573,6 @@ void enter() {
     g_count = 0;
     g_sorted.clear();
     g_node = nullptr;
-    g_gdDraw = false;
     reset();
 }
 
@@ -600,34 +598,12 @@ void onClick(PlayLayer* pl) {
     }
 }
 
-static void drawAll(PlayLayer* pl, CCDrawNode* node, Cfg const& c, bool gd);
-
-namespace {
-    // "Show hitboxes" uses GD's OWN hitbox drawing - the one practice mode and QOLMod use - so colors and range
-    // are exactly the same. Returns false if the level has no debug draw node (then the mod draws them itself).
-    bool gdHitboxes(PlayLayer* pl, bool on) {
-        if (!pl->m_debugDrawNode) return false;
-        if (on) {
-            pl->m_isDebugDrawEnabled = true;
-            pl->m_debugDrawNode->setVisible(true);
-            pl->updateDebugDraw();
-            g_gdDraw = true;
-            return true;
-        }
-        if (g_gdDraw) {            // switched off: back to whatever GD itself wants (practice option)
-            g_gdDraw = false;
-            pl->updateDebugDrawSettings();
-            if (!pl->m_isDebugDrawEnabled) pl->m_debugDrawNode->clear();
-        }
-        return false;
-    }
-}
+static void drawAll(PlayLayer* pl, CCDrawNode* node, Cfg const& c);
 
 void update(PlayLayer* pl) {
     auto& c = Cfg::get();
     static bool s_drawn = false;
-    bool gd = !path::simulating() && gdHitboxes(pl, c.hitboxes);
-    if (!c.hitboxes && !c.playerHitbox && !c.hitboxTrail && !c.hitborders && !noclip::flashing()) {
+    if (!c.hitboxes && !c.playerHitbox && !c.hitboxTrail && !c.hitborders) {
         if (s_drawn && g_node) g_node->clear();     // nothing on: no work at all after the first clear
         s_drawn = false;
         return;
@@ -640,7 +616,7 @@ void update(PlayLayer* pl) {
     // to the Geode log (a few times only) so a vanishing overlay can be traced
     static int s_errors = 0;
     try {
-        drawAll(pl, node, c, gd);
+        drawAll(pl, node, c);
     } catch (std::exception const& e) {
         node->clear();
         if (s_errors++ < 5) log::warn("[hitbox] drawing failed: {}", e.what());
@@ -650,7 +626,7 @@ void update(PlayLayer* pl) {
     }
 }
 
-static void drawAll(PlayLayer* pl, CCDrawNode* node, Cfg const& c, bool gd) {
+static void drawAll(PlayLayer* pl, CCDrawNode* node, Cfg const& c) {
     ensureCache(pl);
 
     // Hitborders and hitboxes are independent: turn both on to get the NaN look (merged danger area underneath,
@@ -662,20 +638,16 @@ static void drawAll(PlayLayer* pl, CCDrawNode* node, Cfg const& c, bool gd) {
         drawTrail(node, g_trail2);
     }
 
-    // noclip: for 0.1 s after every death the hitboxes show up (slightly see-through), even when they are off
-    // (when GD draws the hitboxes itself, objects and player are already drawn by GD)
-    bool flash = noclip::flashing() && !gd;
-    if ((c.hitboxes && !gd) || flash) {
-        float alpha = c.hitboxes ? 1.f : 0.6f;
+    // object hitboxes like GD's own (practice mode): outlines only - spikes / saws red, blocks blue, the rest green
+    if (c.hitboxes) {
         float x0, x1;
         viewRange(pl, x0, x1);
-        forNear(x0, x1, [&](GameObject* obj) { drawObject(node, obj, alpha); });
+        forNear(x0, x1, [&](GameObject* obj) { drawObject(node, obj, 1.f); });
     }
     // the player hitbox works on its own (no need to turn on "Show hitboxes")
-    if ((c.playerHitbox && !gd) || flash) {
-        float alpha = c.playerHitbox ? 1.f : 0.6f;
-        drawPlayer(node, pl->m_player1, alpha);
-        if (pl->m_gameState.m_isDualMode) drawPlayer(node, pl->m_player2, alpha);
+    if (c.playerHitbox || c.hitboxes) {
+        drawPlayer(node, pl->m_player1, 1.f);
+        if (pl->m_gameState.m_isDualMode) drawPlayer(node, pl->m_player2, 1.f);
     }
 }
 

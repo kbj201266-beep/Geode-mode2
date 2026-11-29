@@ -156,8 +156,8 @@ namespace counter {
     std::string loadReplay();
     std::string deleteReplay();
     void openReplaysFolder();
-    void openSoundsFolder();     // your own window sounds: 1.wav, 2.wav, 3.wav, 4.wav (.ogg / .mp3 work too)
-    void playCue(int window);    // the sound of one window (custom file or built-in, higher pitch above 4f)
+    void openSoundsFolder();     // your own window sounds: 1.wav .. 9.wav, one per group (.ogg / .mp3 work too)
+    void playCue(int window);    // the sound of one window group (0-1, 2, 3, 4, 5-6, 7-8, 9-12, 13-16, 17+)
 }
 
 namespace view {

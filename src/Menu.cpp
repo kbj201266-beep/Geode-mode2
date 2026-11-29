@@ -477,14 +477,14 @@ namespace {
             addToggle("Show Rings (circles with the window)", Cfg::get().counterOverlay);
             addToggle("Show Results List", Cfg::get().counterList);
 
-            // window colors: 1 2 3 4 5 6 7 8 9-12 13+ frames - tap a color to change it
+            // window colors: 0-1 2 3 4 5-6 7-8 9-12 13-16 17+ frames - tap a color to change it
             text("Colors", 0.f, m_y, 0.3f, kText, m_content);
-            char const* names[10] = {"1", "2", "3", "4", "5", "6", "7", "8", "9+", "13+"};
-            float x0 = 62.f, gap = (cw - x0 + 6.f) / 10.f;
-            for (int b = 0; b < 10; ++b) {
+            constexpr int groups = Cfg::kWindowGroups;
+            float x0 = 62.f, gap = (cw - x0 + 6.f) / groups;
+            for (int b = 0; b < groups; ++b) {
                 auto spr = CCSprite::create("square02b_001.png");
                 float sz = std::max(1.f, spr->getContentSize().width);
-                spr->setScale(18.f / sz);
+                spr->setScale(20.f / sz);
                 int v = *Cfg::get().windowColor(b);
                 spr->setColor({static_cast<GLubyte>((v >> 16) & 0xFF), static_cast<GLubyte>((v >> 8) & 0xFF),
                                static_cast<GLubyte>(v & 0xFF)});
@@ -493,8 +493,8 @@ namespace {
                 btn->setPosition({x0 + gap * b, m_y});
                 m_contentMenu->addChild(btn);
                 m_swatches.push_back(spr);
-                auto l = CCLabelBMFont::create(names[b], "bigFont.fnt");
-                l->setScale(0.2f);
+                auto l = CCLabelBMFont::create(Cfg::windowGroupName(b), "bigFont.fnt");
+                l->setScale(0.17f);
                 l->setColor({20, 20, 20});
                 l->setPosition({x0 + gap * b, m_y});
                 m_content->addChild(l, 4);
@@ -513,8 +513,8 @@ namespace {
 
         // tap a window color: it switches to the next color of the palette
         void onSwatch(CCObject* s) {
-            static constexpr int kPalette[] = {0xFF4646, 0xFF963C, 0xFFE150, 0xFFFFFF, 0x82F078, 0x3CC864,
-                                               0x5ADCAA, 0x64D2F0, 0x3C8CFF, 0x7896FF, 0xB478FF, 0xFF78D2,
+            static constexpr int kPalette[] = {0xFF4D4D, 0xFFA040, 0xFFF05A, 0xFFFFFF, 0x7CF08C, 0x3CC864,
+                                               0x5ADCAA, 0x82C3FF, 0x3C8CFF, 0x7C7CFF, 0xB482FF, 0xF57CF5,
                                                0xFF3CA0, 0xA0A0A0};
             constexpr int n = sizeof(kPalette) / sizeof(kPalette[0]);
             int b = static_cast<CCNode*>(s)->getTag();
@@ -530,10 +530,11 @@ namespace {
             }
         }
 
-        // your own window sounds: the folder opens; put 1.wav 2.wav 3.wav 4.wav (or .ogg / .mp3) in it
+        // your own window sounds: the folder opens; 1.wav .. 9.wav (or .ogg / .mp3), one per group:
+        // 1 = 0-1f, 2 = 2f, 3 = 3f, 4 = 4f, 5 = 5-6f, 6 = 7-8f, 7 = 9-12f, 8 = 13-16f, 9 = 17+f
         void onSounds(CCObject*) {
             counter::openSoundsFolder();
-            note("Put 1.wav 2.wav 3.wav 4.wav here (5f+ = sound 4, higher)");
+            note("1-4.wav = 0-1,2,3,4f. 5-9.wav optional (5-6..17+), else 4 higher");
         }
 
         // Record from the counter tab: the level restarts when you resume and your run is recorded

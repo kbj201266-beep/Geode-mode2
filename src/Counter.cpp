@@ -1345,8 +1345,10 @@ void openReplaysFolder() {
 }
 
 // ---------- window sounds ----------
-// Your own sounds: put 1.wav, 2.wav, 3.wav and 4.wav (or .ogg / .mp3) into <save dir>/sounds. A window of 5 frames
-// or more plays sound 4 one semitone higher per extra frame. Without your files the built-in sounds are used.
+// The sound follows the same groups as the colors: 0-1, 2, 3, 4, 5-6, 7-8, 9-12, 13-16, 17+ frames.
+// Your own sounds: put 1.wav .. 4.wav (or .ogg / .mp3) into <save dir>/sounds for 0-1, 2, 3 and 4 frames.
+// The bigger groups play sound 4 higher (2 semitones per group: 5-6 = +2 ... 17+ = +10), or your own
+// 5.wav .. 9.wav when you put them there. Without your files the built-in sounds are used.
 namespace {
     asp::fs::Path soundsDir() {
         auto d = Mod::get()->getSaveDir();
@@ -1354,17 +1356,17 @@ namespace {
         (void)utils::file::createDirectoryAll(d);
         return d;
     }
-    // full path of your sound n (1..4), or "" when there is none
+    // full path of your sound n (1..9), or "" when there is none
     std::string customSound(int n) {
-        static std::string cache[5];
-        static bool looked[5] = {};
+        static std::string cache[10];
+        static bool looked[10] = {};
         static auto lastLook = std::chrono::steady_clock::now();
         // look again every few seconds, so files added while the game runs are picked up
         if (std::chrono::steady_clock::now() - lastLook > std::chrono::seconds(5)) {
             for (auto& l : looked) l = false;
             lastLook = std::chrono::steady_clock::now();
         }
-        if (n < 1 || n > 4) return "";
+        if (n < 1 || n > 9) return "";
         if (!looked[n]) {
             looked[n] = true;
             cache[n].clear();
@@ -1383,14 +1385,19 @@ void openSoundsFolder() {
 }
 
 void playCue(int window) {
-    int w = std::max(1, window);
-    int base = std::min(w, 4);
-    // above 4 frames: the 4 frame sound, one semitone higher for every extra frame
-    float pitch = w > 4 ? std::pow(2.f, (w - 4) / 12.f) : 1.f;
-    std::string path = customSound(base);
+    int group = Cfg::windowGroup(window);       // 0 = 0-1f, 1 = 2f, 2 = 3f, 3 = 4f, 4 = 5-6f ... 8 = 17+f
+    // your own file for exactly this group (1.wav .. 9.wav) plays as it is
+    std::string path = customSound(group + 1);
+    float pitch = 1.f;
     if (path.empty()) {
-        auto name = "ding_" + std::to_string(base) + ".wav";
-        path = std::string(Mod::get()->expandSpriteName(name.c_str()));
+        // 0-1, 2, 3, 4 frames: sounds 1..4. Bigger groups: sound 4, two semitones higher per group.
+        int base = std::min(group + 1, 4);
+        if (group > 3) pitch = std::pow(2.f, (group - 3) * 2 / 12.f);
+        path = customSound(base);
+        if (path.empty()) {
+            auto name = "ding_" + std::to_string(base) + ".wav";
+            path = std::string(Mod::get()->expandSpriteName(name.c_str()));
+        }
     }
     FMODAudioEngine::sharedEngine()->playEffect(path, pitch, 1.f, 1.f);
 }

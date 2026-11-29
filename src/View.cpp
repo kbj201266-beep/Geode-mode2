@@ -3,7 +3,7 @@
 //    and a donut ring for every press / release the moment its window is finished - one by one.
 //  - while playing (yourself or the bot): the run's path, and the donut rings appear one by one as you reach
 //    each press / release. Top right: the window of the last one, in frames and milliseconds (2 decimals).
-//  - "Show Results List": the 0-1:, 2:, 3: ... list on the left. It also counts up one by one: while counting
+//  - "Show Results List": the 0-1:, 2:, 3:, 4:, 5-6:, 7-8:, 9-12:, 13-16:, 17+: list on the left. It also counts up one by one: while counting
 //    it grows with every finished window, while playing with every press / release you reach.
 //
 // Performance: nothing here is rebuilt every frame. Nodes are created once per level and kept as pointers,
@@ -24,22 +24,13 @@ namespace kt::view {
 namespace {
     constexpr float kChunk = 480.f;
 
-    // window sizes and their colors: 1, 2, 3, 4, 5, 6, 7, 8, 9-12, 13+ frames. The colors are set in the
+    // window groups and their colors (like NaN GD): 0-1, 2, 3, 4, 5-6, 7-8, 9-12, 13-16, 17+ frames.
+    // The groups live in Config.hpp (the sounds use the same groups). The colors are set in the
     // Window counter tab (tap a color to change it).
-    struct Bucket {
-        char const* label;
-        int lo, hi;
-    };
-    constexpr Bucket kBuckets[] = {
-        {"1:", 0, 1}, {"2:", 2, 2}, {"3:", 3, 3}, {"4:", 4, 4}, {"5:", 5, 5},
-        {"6:", 6, 6}, {"7:", 7, 7}, {"8:", 8, 8}, {"9-12:", 9, 12}, {"13+:", 13, 9999},
-    };
-    constexpr int kBucketCount = sizeof(kBuckets) / sizeof(kBuckets[0]);
+    constexpr int kBucketCount = Cfg::kWindowGroups;
 
-    int bucketOf(int w) {
-        for (int b = 0; b < kBucketCount; ++b) if (w >= kBuckets[b].lo && w <= kBuckets[b].hi) return b;
-        return kBucketCount - 1;
-    }
+    int bucketOf(int w) { return Cfg::windowGroup(w); }
+    std::string bucketLabel(int b) { return std::string(Cfg::windowGroupName(b)) + ":"; }
     ccColor3B bucketColor(int b) {
         int v = *Cfg::get().windowColor(b);
         return {static_cast<GLubyte>((v >> 16) & 0xFF), static_cast<GLubyte>((v >> 8) & 0xFF),
@@ -270,8 +261,8 @@ namespace {
             auto win = CCDirector::get()->getWinSize();
             float y = win.height - 14.f;
             for (int b = 0; b < kBucketCount; ++b) {
-                label(g_stats, kBuckets[b].label, {6.f, y}, 0.4f, bucketColor(b), {0.f, 0.5f});
-                g_statNum[b] = label(g_stats, "0", {96.f, y}, 0.4f, bucketColor(b), {1.f, 0.5f});
+                label(g_stats, bucketLabel(b), {6.f, y}, 0.4f, bucketColor(b), {0.f, 0.5f});
+                g_statNum[b] = label(g_stats, "0", {108.f, y}, 0.4f, bucketColor(b), {1.f, 0.5f});
                 y -= 16.f;
             }
             g_statPct = label(g_stats, "0.00%", {6.f, 26.f}, 0.4f, {255, 255, 255}, {0.f, 0.5f});

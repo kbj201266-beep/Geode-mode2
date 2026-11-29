@@ -6,7 +6,7 @@ Speedhack / Physical TPS / Window frame counter. 메뉴는 일시정지 화면(�
 ## 빌드
 1. Geode SDK + CLI 설치 후 `GEODE_SDK` 환경변수 설정
 2. (아이콘/효과음을 다시 만들고 싶을 때만) `powershell -ExecutionPolicy Bypass -File tools\gen_assets.ps1`
-3. `geode build` → 생성된 `kimyy.gd-toolkit.geode` 를 Geode `mods` 폴더에 복사
+3. `geode build` → 생성된 `kbjgd.gd-toolkit.geode` 를 Geode `mods` 폴더에 복사
 
 ## 아직 컴파일/게임 안에서 검증하지 않은 부분 (SDK가 없는 환경에서 작성함)
 컴파일 에러가 나면 대부분 아래 중 하나입니다. Geode 바인딩 헤더에서 이름/시그니처만 맞추면 됩니다.

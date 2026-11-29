@@ -1,0 +1,184 @@
+#pragma once
+#include <Geode/Geode.hpp>
+#include <string>
+#include <vector>
+#include "Config.hpp"
+
+// Public surface of every feature module. Hooks live in Hooks.cpp and only call these.
+namespace kt {
+
+namespace hitbox {
+    void enter();              // new level: forget cached objects and nodes
+    void update(PlayLayer*);   // draws hitboxes / borders / trail each frame
+    void onTick(PlayLayer*);   // once per physics tick: adds one trail box
+    void onClick(PlayLayer*);  // a click / release: a dot on the yellow center line (hitborders)
+    void reset();              // clears trail history (on every death / restart)
+}
+
+namespace path {
+    void update(PlayLayer*);   // pathfinder: simulates a dummy player forward
+    bool simulating();         // true while the dummy is being stepped
+    void onSimDeath(GameObject* obj);
+    void reset();
+    void forget();             // the level is already gone: drop the dummy without touching it
+}
+
+namespace noclip {
+    void onHit();              // called instead of dying
+    void onStep();
+    float accuracy();          // 0..100
+    int deaths();              // how many times you "died" in this attempt
+    bool flashing();           // a hit happened within the last 0.1 s (hitboxes flash)
+    void reset();
+}
+
+// Autoclicker: clicks by itself at the chosen clicks per second while a level is being played
+namespace autoclick {
+    void onStep(GJBaseGameLayer*);   // once per physics tick
+    void reset();                    // new attempt: the button starts released
+}
+
+// Safe mode: an attempt in which any tool was used (noclip, speedhack, TPS, hitboxes, trail, hitborders,
+// pathfinder, layout mode, bot playback, counter) is never saved - no new best, no completion.
+namespace safe {
+    void onAttemptStart(PlayLayer*, bool newLevel);   // level entered / restarted / respawned
+    void check(PlayLayer*);                           // every frame and before a completion
+    bool tainted();                                   // this attempt will not be saved
+    std::string toolsOnList();                        // the tools that are on now ("" = none)
+}
+
+namespace speed {
+    float factor();            // total time scale: speedhack * counting speed (used by the scheduler hook)
+    void updatePitch();        // music pitch follows the speedhack
+    int planSteps(float dt, float& step);   // physical TPS: how many physics updates of `step` seconds to run
+    void onStep();             // counts physics steps for the TPS readout
+    float measuredTps();
+}
+
+namespace practice {
+    void sync(PlayLayer*);     // re-seek music after a checkpoint respawn
+}
+
+namespace layout {
+    void apply(PlayLayer*);    // layout mode: hide decoration, paint hitbox objects white (or undo it)
+    void refresh(PlayLayer*);  // every frame: applies a switch change right away (no level re-open needed)
+    void reset();              // forget everything about the current level (leaving / entering a level)
+    bool blockTrigger(GameObject*); // layout mode: true = this color / pulse / alpha trigger does nothing
+    // every level color change goes through this; false = ignore it (layout mode keeps bg/ground blue)
+    bool filterColor(int colorID, cocos2d::ccColor3B& color, float& fadeTime, int& copyID);
+}
+
+namespace counter {
+    struct Input {
+        int frame;
+        bool down;
+        bool p1;
+        // bot frame fix: where the player was when this input happened in the recording. Playback puts the
+        // player exactly there before pressing, so tiny differences can never add up and the bot follows the
+        // recorded run exactly.
+        bool fix = false;
+        float x = 0.f, y = 0.f, rot = 0.f;
+        double yv = 0.0;
+    };
+    struct Result {
+        int frame = 0;           // the press
+        int early = 0;
+        int late = 0;
+        bool counted = false;
+        int relFrame = -1;       // its release (-1 = held to the end)
+        int relEarly = 0;
+        int relLate = 0;
+        bool relCounted = false;
+        int window() const { return early + late + 1; }
+        int relWindow() const { return relEarly + relLate + 1; }
+    };
+    struct Cue {                 // one counted press or release, as shown in the level
+        int frame;
+        int window;
+        bool release;
+        cocos2d::CCPoint pos;    // where it happened in the level
+    };
+    struct TrialLine {
+        std::vector<cocos2d::CCPoint> pts;   // path of one counting trial
+        bool ok;                              // survived (white) or died (red)
+    };
+
+    enum class Mode { Disabled = 0, Record = 1, Playback = 2 };
+
+    void onLevelEnter(PlayLayer*);
+    void onLevelExit();                                            // stop counting, free the saved checkpoints
+    bool filterInput(bool down, int button, bool p1);              // false = swallow the real input
+    void onInput(GJBaseGameLayer*, bool down, int button, bool p1);
+    void beforeStep(GJBaseGameLayer*);                             // inject macro / show cues
+    void afterStep();                                              // the physics step is over
+    void onStoreCheckpoint(PlayLayer*, CheckpointObject*);         // practice checkpoint placed
+    void onLoadCheckpoint(PlayLayer*, CheckpointObject*);          // practice respawn (before onReset)
+    bool onDeath(PlayLayer*, GameObject* obj);                     // true = swallow the death
+    bool onComplete(PlayLayer*);                                   // true = swallow level complete
+    void onReset(PlayLayer*);                                      // after a reset AND after a checkpoint load
+    void update(PlayLayer*);                                       // state machine (finish a run / respawn)
+    bool pendingReset();                                           // a respawn for the next run is waiting
+
+    Mode mode();
+    void setMode(Mode);
+    std::string startCounting();   // returns what happens ("Counting 5 clicks..." or why it cannot start)
+    void cancelCounting();
+    void abortCounting(std::string const& why);   // stop counting and show why
+    float speedFactor();         // always 1 (counting runs many steps per frame instead, see Hooks.cpp)
+    bool isRecording();
+    bool isCounting();
+    bool botPlaying();           // Playback mode with a replay: the mod is clicking, not the player
+    std::string statusText();
+    std::string summaryText();
+    std::string countingText();  // "Counting.. 10/26\nETA ~51s"
+    std::string macroInfo();     // "Loaded  -  30 inputs at 240 TPS"
+    std::string infoText();      // everything, for Copy Info
+
+    // data for the on-level overlay
+    std::vector<Result> const& results();
+    std::vector<Cue> const& cues();          // finished windows in frame order (shown one by one while playing)
+    std::vector<Cue> countedCues();          // everything counted so far (grows while counting)
+    size_t cueCursor();                      // how many cues the player has reached in this attempt
+    int lastCue();                           // index in cues() of the last reached one, -1 = none
+    bool baselineRunning();                  // the first (path recording) run of a count
+    std::vector<cocos2d::CCPoint> const& pathPoints();
+    std::vector<TrialLine> const& trialLines();
+    std::vector<cocos2d::CCPoint> const& currentTrialPath();
+    int version();               // changes whenever the overlay must be redrawn
+    int trialSerial();           // changes whenever a counting trial finished (trial lines must be redrawn)
+
+    // replay files (each returns a short message for the user)
+    std::string currentName();
+    void selectReplay(int delta);
+    std::string newReplay(std::string const& name);
+    std::string suggestedReplayName();   // "Level", or "Level (1)", "Level (2)" ... if that name is taken
+    std::string saveReplay();
+    std::string loadReplay();
+    std::string deleteReplay();
+    void openReplaysFolder();
+    void openSoundsFolder();     // your own window sounds: 1.wav, 2.wav, 3.wav, 4.wav (.ogg / .mp3 work too)
+    void playCue(int window);    // the sound of one window (custom file or built-in, higher pitch above 4f)
+}
+
+namespace view {
+    void reset();              // new level: forget cached nodes
+    void update(PlayLayer*);   // window counter overlay: path, donut rings, window numbers, stats
+}
+
+namespace hud {
+    void attach(PlayLayer*);
+    void detach();             // the level is going away: forget its labels
+    void update(PlayLayer*);
+    void flash(std::string const& text);
+    void noclipFlash();          // red screen flash on a noclip death
+}
+
+namespace ui {
+    void open();                 // opens the toolkit menu
+    bool isOpen();
+    void spawnButton();          // creates the floating, draggable menu button (shown in every scene)
+    void refreshButton();        // re-applies size after the slider changed
+    cocos2d::CCSprite* modSprite(char const* name);   // one of this mod's own images
+}
+
+} // namespace kt

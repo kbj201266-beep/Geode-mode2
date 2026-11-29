@@ -1,0 +1,1398 @@
+// Window frame counter + replay files.
+//
+// Modes (like a bot menu):  Disabled / Record / Playback
+//  - Record:   choose it and resume - the level restarts by itself and every click is stored. Practice mode is
+//              fine: when you respawn at a checkpoint, the replay is cut back to that frame and continues.
+//              Finish the level to end the recording.
+//  - Playback: the replay is played back by the mod, on exactly the frames it was recorded on.
+//              "Ignore Inputs" blocks your own clicks meanwhile.
+//  - Count:    1) one normal run of the replay from the level start. It records the player's path, where every
+//                 click and release happened, and saves a checkpoint a few frames before every click.
+//                 If the replay dies somewhere, the clicks before that point are still counted.
+//              2) for every click: respawn at the checkpoint before it and
+//                   - first replay it UNCHANGED (control run). If that does not survive, the checkpoint is not
+//                     exact: the frame offset is re-calibrated (0, +1, -1), and if it still fails this click is
+//                     counted with full level restarts instead. This is what guarantees correct windows - before,
+//                     a broken checkpoint made every shift die, so every click showed "1".
+//                   - shift the click (with its release) earlier / later by 1,2,3... frames  -> click window
+//                   - shift only the release earlier / later                                 -> release window
+//                 A shift "works" if the player survives until the NEXT click. window = early + late + 1.
+//                 The respawn goes through the game's own practice respawn (resetLevel with our checkpoint),
+//                 so every object, orb, trigger and moving block is reset exactly like a real respawn.
+//              3) when done, the level restarts from the beginning.
+//   Speed: while counting, the game is stepped as many times per rendered frame as fit into ~14 ms (only one
+//   picture is drawn per frame), so counting runs as fast as the device allows.
+//  - Play:     while you (or the bot) play, every click / release shows its window one by one as you reach it.
+// Replays are text files in <save dir>/replays/<name>.ktr:
+//   1 inputs "frame:down:p1;"            2 click results "frame:early:late:counted;"
+//   3 click positions "x,y;"             4 path "x,y;"
+//   5 release results "early:late:counted;"   6 release positions "x,y;"
+#include "Common.hpp"
+#include "PlayerState.hpp"
+#include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <filesystem>
+#include <map>
+#include <sstream>
+#include <type_traits>
+
+using namespace geode::prelude;
+
+namespace kt::counter {
+
+namespace {
+    constexpr int kMaxSide = 12;         // search at most 12 frames each way -> window up to 25f
+    constexpr float kNoPos = -1e9f;
+    constexpr size_t kMaxLines = 16;     // trial lines kept on screen for the current click
+    constexpr int kCalib[3] = {0, 1, -1};   // frame offsets tried when the control run from a checkpoint fails
+
+    enum class Phase { Idle, Baseline, Trial };
+    // sides of one click: 0 click earlier, 1 click later, 2 release earlier, 3 release later, 4 control (unchanged)
+    enum Side { DownEarly = 0, DownLate = 1, RelEarly = 2, RelLate = 3, Control = 4 };
+
+    constexpr int kSurvive = 120;        // a shifted run must also survive this many ticks after the input
+
+    struct Click {
+        int down = 0;        // index into macro
+        int rel = -1;        // index of the matching release (-1 = held to the end)
+        int checkFrame = 0;  // surviving until here = success (next click, and at least kSurvive ticks)
+        int nextPress = 0;   // frame of the next press (inputs may not be moved past it)
+    };
+
+    // full player state saved with every checkpoint: see PlayerState.hpp
+
+    struct S {
+        Mode mode = Mode::Disabled;
+        std::vector<Input> macro;
+        std::vector<Click> clicks;
+        std::vector<Result> results;
+        std::vector<Cue> cues;               // finished windows in frame order (live display)
+        size_t cueCursor = 0;                // cues already reached in this attempt
+        int lastCue = -1;
+        std::vector<int> downToClick;        // macro index -> click index (-1 = not a click press)
+        std::vector<int> relToClick;         // macro index -> click index (-1 = not a click release)
+        std::vector<CCPoint> clickPos;       // where each press happened (from the counting run)
+        std::vector<CCPoint> relPos;         // where each release happened
+        std::vector<CCPoint> path;           // player path from the counting run
+        int lastPathFrame = -1;
+        int version = 0;                     // bumps whenever the overlay must redraw
+        int trialSerial = 0;                 // bumps whenever the finished trial lines change
+
+        std::vector<CheckpointObject*> cps;  // retained checkpoint a few frames before each click
+        std::vector<int> cpFrame;            // planned frame of each checkpoint
+        std::vector<int> cpAt;               // frame it was really taken on
+        std::vector<PState> cpP1, cpP2;      // full player state at that moment (see PState)
+        int pendingIdx = -1;                 // which checkpoint is being loaded
+        std::vector<char> relMatters;        // per click: the release changes the path (ship, wave, robot)
+        // per click: -1 not tested, 1 checkpoint replays exactly, 0 checkpoint broken -> testing a full restart,
+        //            2 full restart verified, 3 not reproducible at all (skipped, shown as "?")
+        std::vector<signed char> cpOk;
+        int broken = 0;                      // clicks that could not be reproduced
+        std::vector<std::string> notes;      // per click: how it was counted (Copy Info)
+        int lastDeathFrame = -1, lastDeathId = -1;
+        std::string lastTrial;               // shown under the counting text
+        size_t nextCp = 0;
+        int frameShift = 0;                  // added to the game's frame counter after a checkpoint respawn
+        int pendingCp = -1;                  // frame of the checkpoint that is being loaded right now
+        int calibIdx = 0;                    // which kCalib value the control run uses
+        int bestShift = 0;                   // the calibration that worked last (tried first for the next click)
+        int fallbacks = 0;                   // clicks that had to be counted with full restarts
+        bool reached = false;                // the current run survived until its check frame
+        std::vector<CCPoint> trialPath;      // path of the running trial
+        std::vector<TrialLine> lines;        // finished trials of the current click
+
+        std::vector<std::string> names;      // replay files on disk
+        int sel = 0;
+
+        bool armed = false, recording = false;
+        Phase phase = Phase::Idle;
+        bool needReset = false, trialDead = false, completed = false, injecting = false;
+        bool restartAfter = false;           // put the player back at the level start on the next frame
+        int stepFrame = 0;                   // frame number of the physics step being processed right now
+        bool inStep = false;                 // inside a physics step right now (between beforeStep and afterStep)
+        // clicks that came in between two physics steps: they belong to the NEXT step and get its frame there.
+        // Before, they got the frame of the step before, so the bot pressed one tick too early.
+        std::vector<std::pair<bool, bool>> pendingRec;    // {down, p1}
+
+        // practice fix while recording: the full player state of every practice checkpoint, put back when you
+        // respawn there - like a continuous run, so the recorded bot replays it the same way from the start
+        std::map<CheckpointObject*, std::pair<PState, PState>> practice;
+        CheckpointObject* practiceCp = nullptr;   // checkpoint loaded by the respawn being processed right now
+        std::string levelName;               // name of the level being played (new recordings are named after it)
+        // Recording keeps the attempt that got FURTHEST. Before, a death in normal mode started the recording
+        // over and only the last attempt was saved - usually a short one with a single click.
+        std::vector<Input> best;
+        int bestFrame = -1;
+
+        // TPS the replay was recorded at: frames only mean the same thing at the same TPS, so counting and
+        // playback switch the game to it
+        int replayTps = 240;
+
+        // bot frame fix: the players' state at the start of the current step (taken once per frame)
+        struct Snap { float x = 0.f, y = 0.f, rot = 0.f; double yv = 0.0; bool ok = false; };
+        Snap snap[2];
+        int snapFrame = -1;
+        // The whole recorded path, one entry per tick (index = frame): playback puts the player exactly there
+        // every tick, so the bot follows the recording exactly - nothing can drift between two clicks.
+        struct TrackPt { Snap p[2]; };
+        std::vector<TrackPt> track;
+        std::vector<TrackPt> bestTrack;      // the path of the furthest attempt (see best)
+
+        std::vector<Input> trial;           // what is injected (macro for playback, shifted macro for counting)
+        size_t cursor = 0;
+        int checkFrame = 0;
+        int k = 0, dir = 0, off = 0;
+        int limit = 0;                       // clicks that can be counted (all, or those before the replay dies)
+        int deathFrame = 0;
+        std::chrono::steady_clock::time_point t0;
+        std::string msg = "Idle";
+    } s;
+
+    bool active() { return s.phase != Phase::Idle; }
+    bool playing() { return s.mode == Mode::Playback && !s.macro.empty() && !active(); }
+    int rawFrame(GJBaseGameLayer* l) { return static_cast<int>(l->m_gameState.m_currentProgress); }
+    int frameOf(GJBaseGameLayer* l) { return rawFrame(l) + (s.phase != Phase::Idle ? s.frameShift : 0); }
+    bool hasPos(CCPoint const& p) { return p.x > kNoPos / 2; }
+
+    // frame offset used for the current control run: the one that worked last first, then 0 / +1 / -1
+    int calibShift() { return s.calibIdx == 0 ? s.bestShift : kCalib[s.calibIdx]; }
+
+    // ---------- bot frame fix ----------
+    void takeSnap(PlayerObject* p, S::Snap& o) {
+        o.ok = p != nullptr;
+        if (!p) return;
+        auto pos = p->getPosition();
+        o.x = pos.x;
+        o.y = pos.y;
+        o.rot = p->getRotation();
+        o.yv = p->m_yVelocity;
+    }
+    // a recorded input, with where its player was at the start of that step
+    Input recordedInput(int frame, bool down, bool p1) {
+        Input in{frame, down, p1};
+        auto& sn = s.snap[p1 ? 0 : 1];
+        if (sn.ok) {
+            in.fix = true;
+            in.x = sn.x;
+            in.y = sn.y;
+            in.rot = sn.rot;
+            in.yv = sn.yv;
+        }
+        return in;
+    }
+    // playback: the player is put exactly where it was in the recording, then the button is pressed
+    void applyFix(PlayerObject* p, Input const& in) {
+        if (!p || !in.fix) return;
+        CCPoint pos(in.x, in.y);
+        p->m_position = pos;
+        p->setPosition(pos);
+        p->setRotation(in.rot);
+        p->m_yVelocity = in.yv;
+    }
+
+    void syncTrial() { s.trial = s.macro; }
+    void syncCursor(int frame) {
+        s.cursor = std::lower_bound(s.trial.begin(), s.trial.end(), frame,
+                                    [](Input const& i, int f) { return i.frame < f; }) - s.trial.begin();
+    }
+    void syncCues(int frame) {
+        s.cueCursor = std::lower_bound(s.cues.begin(), s.cues.end(), frame,
+                                       [](Cue const& c, int f) { return c.frame < f; }) - s.cues.begin();
+        s.lastCue = static_cast<int>(s.cueCursor) - 1;
+    }
+
+    void releaseCps() {
+        for (auto cp : s.cps) if (cp) cp->release();
+        s.cps.clear();
+        s.cpFrame.clear();
+        s.cpAt.clear();
+        s.cpP1.clear();
+        s.cpP2.clear();
+        s.cpOk.clear();
+        s.nextCp = 0;
+        s.pendingIdx = -1;
+        s.frameShift = 0;
+        s.pendingCp = -1;
+    }
+
+    // ---------- (de)serialization ----------
+    // calls f(a, b, c, d) for every "a:b:c[:d];" entry (d = -1 when missing)
+    template <class F>
+    void parse(std::string const& str, F&& f) {
+        size_t pos = 0;
+        while (pos < str.size()) {
+            auto end = str.find(';', pos);
+            if (end == std::string::npos) break;
+            int a, b, c, d = -1;
+            if (std::sscanf(str.substr(pos, end - pos).c_str(), "%d:%d:%d:%d", &a, &b, &c, &d) >= 3) f(a, b, c, d);
+            pos = end + 1;
+        }
+    }
+
+    template <class F>
+    void parsePts(std::string const& str, F&& f) {
+        size_t pos = 0;
+        while (pos < str.size()) {
+            auto end = str.find(';', pos);
+            if (end == std::string::npos) break;
+            float x, y;
+            if (std::sscanf(str.substr(pos, end - pos).c_str(), "%f,%f", &x, &y) == 2) f(x, y);
+            pos = end + 1;
+        }
+    }
+
+    // every counted press and release, in counting order (press of click 0, its release, press of click 1 ...)
+    std::vector<Cue> collectCues() {
+        std::vector<Cue> out;
+        for (size_t i = 0; i < s.results.size(); ++i) {
+            auto& r = s.results[i];
+            if (r.counted) out.push_back({r.frame, r.window(), false, i < s.clickPos.size() ? s.clickPos[i] : CCPoint(kNoPos, kNoPos)});
+            if (r.relCounted && r.relFrame >= 0)
+                out.push_back({r.relFrame, r.relWindow(), true, i < s.relPos.size() ? s.relPos[i] : CCPoint(kNoPos, kNoPos)});
+        }
+        return out;
+    }
+
+    void buildCues() {
+        s.cues = collectCues();
+        std::stable_sort(s.cues.begin(), s.cues.end(), [](Cue const& a, Cue const& b) { return a.frame < b.frame; });
+        s.cueCursor = 0;
+        s.lastCue = -1;
+    }
+
+    void buildClicks() {
+        s.clicks.clear();
+        int last = s.macro.empty() ? 0 : s.macro.back().frame;
+        for (int i = 0; i < static_cast<int>(s.macro.size()); ++i) {
+            auto& in = s.macro[i];
+            if (!in.down) continue;
+            Click c;
+            c.down = i;
+            c.nextPress = last + 90;
+            for (int j = i + 1; j < static_cast<int>(s.macro.size()); ++j) {
+                if (c.rel < 0 && !s.macro[j].down && s.macro[j].p1 == in.p1) c.rel = j;
+                if (s.macro[j].down) { c.nextPress = s.macro[j].frame; break; }
+            }
+            // a shift only works if the run survives until the next click AND a while after the input
+            // (the recorded inputs keep playing meanwhile)
+            c.checkFrame = std::max(c.nextPress, in.frame + kSurvive);
+            s.clicks.push_back(c);
+        }
+        s.results.assign(s.clicks.size(), Result{});
+        s.downToClick.assign(s.macro.size(), -1);
+        s.relToClick.assign(s.macro.size(), -1);
+        for (size_t i = 0; i < s.clicks.size(); ++i) {
+            auto& c = s.clicks[i];
+            s.results[i].frame = s.macro[c.down].frame;
+            s.results[i].relFrame = c.rel >= 0 ? s.macro[c.rel].frame : -1;
+            s.downToClick[c.down] = static_cast<int>(i);
+            if (c.rel >= 0) s.relToClick[c.rel] = static_cast<int>(i);
+        }
+        s.clickPos.assign(s.clicks.size(), CCPoint(kNoPos, kNoPos));
+        s.relPos.assign(s.clicks.size(), CCPoint(kNoPos, kNoPos));
+    }
+
+    std::string encode() {
+        std::ostringstream o;
+        char b[64];
+        for (auto& i : s.macro) o << i.frame << ':' << i.down << ':' << i.p1 << ';';
+        o << '\n';
+        for (auto& x : s.results) o << x.frame << ':' << x.early << ':' << x.late << ':' << (x.counted ? 1 : 0) << ';';
+        o << '\n';
+        for (auto& p : s.clickPos) { std::snprintf(b, sizeof b, "%.1f,%.1f;", p.x, p.y); o << b; }
+        o << '\n';
+        for (auto& p : s.path) { std::snprintf(b, sizeof b, "%.1f,%.1f;", p.x, p.y); o << b; }
+        o << '\n';
+        for (auto& x : s.results) o << x.relEarly << ':' << x.relLate << ':' << (x.relCounted ? 1 : 0) << ';';
+        o << '\n';
+        for (auto& p : s.relPos) { std::snprintf(b, sizeof b, "%.1f,%.1f;", p.x, p.y); o << b; }
+        o << '\n';
+        // 7: bot frame fix, one entry per input: "x,y,yVelocity,rotation;" or "-;"
+        char fb[128];
+        for (auto& i : s.macro) {
+            if (i.fix) {
+                std::snprintf(fb, sizeof fb, "%.9g,%.9g,%.17g,%.9g;", i.x, i.y, i.yv, i.rot);
+                o << fb;
+            } else {
+                o << "-;";
+            }
+        }
+        o << '\n';
+        // 8: TPS the replay was recorded at
+        o << s.replayTps << '\n';
+        // 9: the recorded path, one entry per tick: "x,y,yv,rot" (player 1) [ "|x,y,yv,rot" (player 2) ] ";"
+        for (auto& t : s.track) {
+            if (!t.p[0].ok) { o << "-;"; continue; }
+            std::snprintf(fb, sizeof fb, "%.9g,%.9g,%.17g,%.9g", t.p[0].x, t.p[0].y, t.p[0].yv, t.p[0].rot);
+            o << fb;
+            if (t.p[1].ok) {
+                std::snprintf(fb, sizeof fb, "|%.9g,%.9g,%.17g,%.9g", t.p[1].x, t.p[1].y, t.p[1].yv, t.p[1].rot);
+                o << fb;
+            }
+            o << ';';
+        }
+        o << '\n';
+        return o.str();
+    }
+
+    int currentTpsInt() { return static_cast<int>(std::lround(Cfg::get().currentTps())); }
+
+    // counting / playback run at the TPS the replay was recorded at (a window of 3 ticks at 360 TPS is not the
+    // same as 3 ticks at 240 TPS). Returns a short note when the TPS was switched.
+    std::string applyReplayTps() {
+        int want = std::clamp(s.replayTps, 240, 2000);
+        if (want == currentTpsInt()) return "";
+        auto& c = Cfg::get();
+        c.tpsBypass = want != 240;
+        c.tps = static_cast<float>(want);
+        c.save();
+        log::info("[counter] TPS switched to {} (the replay was recorded at that TPS)", want);
+        return " (TPS set to " + std::to_string(want) + ", like the recording)";
+    }
+
+    void decode(std::string const& text) {
+        std::vector<std::string> lines;
+        std::string cur;
+        for (char ch : text) {
+            if (ch == '\n') { lines.push_back(cur); cur.clear(); }
+            else if (ch != '\r') cur += ch;
+        }
+        if (!cur.empty()) lines.push_back(cur);
+        while (lines.size() < 9) lines.emplace_back();
+        // recorded path (replays from before v1.5 have none: they play with the per-click fix only)
+        s.track.clear();
+        {
+            auto& str = lines[8];
+            size_t pos = 0;
+            while (pos < str.size()) {
+                auto end = str.find(';', pos);
+                if (end == std::string::npos) break;
+                S::TrackPt t;
+                auto part = str.substr(pos, end - pos);
+                auto bar = part.find('|');
+                auto one = [](std::string const& txt, S::Snap& sn) {
+                    float x, y, rot;
+                    double yv;
+                    if (std::sscanf(txt.c_str(), "%f,%f,%lf,%f", &x, &y, &yv, &rot) == 4) {
+                        sn.x = x; sn.y = y; sn.yv = yv; sn.rot = rot; sn.ok = true;
+                    }
+                };
+                one(part.substr(0, bar), t.p[0]);
+                if (bar != std::string::npos) one(part.substr(bar + 1), t.p[1]);
+                s.track.push_back(t);
+                pos = end + 1;
+            }
+        }
+        s.replayTps = 240;
+        if (!lines[7].empty()) {
+            int t = 0;
+            if (std::sscanf(lines[7].c_str(), "%d", &t) == 1 && t >= 240 && t <= 2000) s.replayTps = t;
+        }
+
+        s.macro.clear();
+        parse(lines[0], [](int f, int d, int p, int) { s.macro.push_back({f, d != 0, p != 0}); });
+        buildClicks();
+        size_t i = 0;
+        parse(lines[1], [&](int f, int e, int l, int counted) {
+            if (i < s.results.size() && s.results[i].frame == f) {
+                s.results[i].early = e;
+                s.results[i].late = l;
+                s.results[i].counted = counted < 0 ? (e + l > 0) : counted != 0;
+            }
+            ++i;
+        });
+        size_t j = 0;
+        parsePts(lines[2], [&](float x, float y) {
+            if (j < s.clickPos.size()) s.clickPos[j] = CCPoint(x, y);
+            ++j;
+        });
+        s.path.clear();
+        parsePts(lines[3], [](float x, float y) { s.path.push_back(CCPoint(x, y)); });
+        size_t r = 0;
+        parse(lines[4], [&](int e, int l, int counted, int) {
+            if (r < s.results.size()) {
+                s.results[r].relEarly = e;
+                s.results[r].relLate = l;
+                s.results[r].relCounted = counted != 0 && s.results[r].relFrame >= 0;
+            }
+            ++r;
+        });
+        size_t q = 0;
+        parsePts(lines[5], [&](float x, float y) {
+            if (q < s.relPos.size()) s.relPos[q] = CCPoint(x, y);
+            ++q;
+        });
+        // bot frame fix (older replays do not have it: they play without it)
+        {
+            size_t idx = 0, pos = 0;
+            auto& str = lines[6];
+            while (pos < str.size() && idx < s.macro.size()) {
+                auto end = str.find(';', pos);
+                if (end == std::string::npos) break;
+                float x, y, rot;
+                double yv;
+                auto& in = s.macro[idx];
+                if (std::sscanf(str.substr(pos, end - pos).c_str(), "%f,%f,%lf,%f", &x, &y, &yv, &rot) == 4) {
+                    in.fix = true;
+                    in.x = x;
+                    in.y = y;
+                    in.yv = yv;
+                    in.rot = rot;
+                }
+                ++idx;
+                pos = end + 1;
+            }
+        }
+        buildCues();
+        syncTrial();
+        s.cursor = 0;
+        ++s.version;
+    }
+
+    // ---------- files ----------
+    asp::fs::Path replaysDir() {
+        auto d = Mod::get()->getSaveDir();
+        d /= "replays";
+        (void)utils::file::createDirectoryAll(d);
+        return d;
+    }
+    asp::fs::Path replayPath(std::string const& name) {
+        auto p = replaysDir();
+        p /= (name + ".ktr");
+        return p;
+    }
+
+    void refreshList() {
+        std::string keep = (s.sel >= 0 && s.sel < static_cast<int>(s.names.size())) ? s.names[s.sel] : "";
+        if (keep.empty()) keep = Mod::get()->getSavedValue<std::string>("replayName", "");
+        s.names.clear();
+        auto r = utils::file::readDirectory(replaysDir());
+        if (r.isOk()) {
+            for (auto& p : r.unwrap()) {
+                auto ext = p.extension();
+                auto stem = p.stem();
+                if (ext && stem && *ext == "ktr") s.names.push_back(std::string(*stem));
+            }
+        }
+        std::sort(s.names.begin(), s.names.end());
+        s.sel = 0;
+        for (int i = 0; i < static_cast<int>(s.names.size()); ++i) if (s.names[i] == keep) s.sel = i;
+    }
+
+    bool hasSelection() { return s.sel >= 0 && s.sel < static_cast<int>(s.names.size()); }
+
+    void autosave() {
+        if (!hasSelection()) return;
+        (void)utils::file::writeString(replayPath(s.names[s.sel]), encode());
+    }
+
+    // A free replay name made from the level's name: "Level", then "Level (1)", "Level (2)" ...
+    std::string uniqueLevelName() {
+        // the level name is remembered on entering (the level may already be going away here)
+        std::string base = s.levelName.empty() ? std::string("replay") : s.levelName;
+        std::string name;
+        for (char ch : base) {
+            if (std::isalnum(static_cast<unsigned char>(ch)) || ch == ' ' || ch == '_' || ch == '-') name += ch;
+        }
+        while (!name.empty() && name.back() == ' ') name.pop_back();
+        if (name.empty()) name = "replay";
+        if (name.size() > 24) name.resize(24);
+        refreshList();
+        std::string unique = name;
+        for (int i = 1; std::find(s.names.begin(), s.names.end(), unique) != s.names.end(); ++i)
+            unique = name + " (" + std::to_string(i) + ")";
+        return unique;
+    }
+
+    // Every recording is saved as a NEW replay named after the level (an existing one is never overwritten),
+    // and that replay gets selected, so the window counter counts what you just recorded.
+    void selectLevelReplay() {
+        std::string name = uniqueLevelName();
+        (void)utils::file::writeString(replayPath(name), "");
+        Mod::get()->setSavedValue<std::string>("replayName", name);
+        refreshList();
+        for (int i = 0; i < static_cast<int>(s.names.size()); ++i) if (s.names[i] == name) s.sel = i;
+    }
+
+    // Ends a recording and ALWAYS saves it - when the level is completed, but also when you quit the level,
+    // switch the mode, press Count Macro, or never finished (practice runs usually never reach 100%).
+    // Not completed: the attempt that got furthest is saved. Record mode stays on: the next restart from the
+    // start records again, into a new replay (Level (1), Level (2) ...).
+    bool g_forceArm = false;     // the restart done by Record mode itself starts the recording, whatever frame
+    void finishRecording(bool completed = false) {
+        if (!s.recording) { s.armed = false; return; }
+        s.recording = false;
+        s.armed = false;
+        if (!completed && s.bestFrame > s.stepFrame && !s.best.empty()) {
+            s.macro = s.best;
+            s.track = s.bestTrack;
+        }
+        s.best.clear();
+        s.bestTrack.clear();
+        s.bestFrame = -1;
+        if (s.macro.empty()) {
+            s.msg = "Nothing recorded";
+            log::info("[counter] recording ended: nothing recorded");
+            return;
+        }
+        buildClicks();
+        buildCues();
+        s.path.clear();
+        s.replayTps = currentTpsInt();       // recorded at this TPS
+        selectLevelReplay();
+        autosave();
+        syncTrial();
+        ++s.version;
+        s.msg = "Recorded " + std::to_string(s.clicks.size()) + " clicks - saved as \"" +
+                (hasSelection() ? s.names[s.sel] : std::string("?")) + "\"";
+        log::info("[counter] recording saved: {} inputs, {} clicks, completed={}, file \"{}\"", s.macro.size(),
+                  s.clicks.size(), completed, hasSelection() ? s.names[s.sel] : std::string("?"));
+    }
+
+    // reads the selected replay file into memory; false if there is none / it cannot be read
+    bool loadSelected() {
+        refreshList();
+        if (!hasSelection()) return false;
+        auto r = utils::file::readString(replayPath(s.names[s.sel]));
+        if (!r.isOk()) return false;
+        decode(r.unwrap());
+        return true;
+    }
+
+    // ---------- trial construction ----------
+    // click = -1 builds the untouched macro (baseline). Returns false if the shift is impossible
+    // (it would reorder inputs, or the release would come before its press / after the next click).
+    bool makeTrial(int click, int off, int side) {
+        s.trial = s.macro;
+        if (click < 0) {
+            s.checkFrame = (s.macro.empty() ? 0 : s.macro.back().frame) + kSurvive + 10;
+            return true;
+        }
+        auto& c = s.clicks[click];
+        if (side == Control) {               // unchanged inputs from this click's checkpoint
+            s.checkFrame = c.checkFrame;
+            return true;
+        }
+        bool releaseOnly = side >= RelEarly;
+        if (releaseOnly) {
+            if (c.rel < 0) return false;
+            s.trial[c.rel].frame += off;
+            if (s.trial[c.rel].frame <= s.trial[c.down].frame) return false;
+            if (s.trial[c.rel].frame >= c.nextPress) return false;
+        } else {
+            s.trial[c.down].frame += off;
+            if (c.rel >= 0) s.trial[c.rel].frame += off;
+            if (s.trial[c.down].frame < 1) return false;
+            if (s.trial[c.down].frame >= c.nextPress) return false;
+            // the respawn point is before the earliest press we try; never move a press in front of it
+            if (s.cpOk[click] == 1 && s.trial[c.down].frame < s.cpFrame[click]) return false;
+        }
+        // Only the moved inputs are checked. Before, EVERY input had to be at frame 1 or later - but every
+        // recording starts with a release at frame 0, so every shifted run was refused without being tried and
+        // every click came out as "1 frame".
+        for (size_t i = 1; i < s.trial.size(); ++i) {
+            if (s.trial[i].frame < s.trial[i - 1].frame) return false;
+        }
+        s.checkFrame = c.checkFrame;
+        return true;
+    }
+
+    void advanceClick() {
+        ++s.k;
+        s.dir = Control;
+        s.off = 0;
+        s.calibIdx = 0;
+        s.lines.clear();
+        ++s.trialSerial;
+    }
+
+    // move on to the next side of the current click, or to the next click
+    void nextSide() {
+        auto& r = s.results[s.k];
+        switch (s.dir) {
+            case DownEarly: s.dir = DownLate; s.off = 1; break;
+            case DownLate:
+                r.counted = true;          // the click window is final: it appears on screen now
+                ++s.version;
+                log::info("[counter] click {} (frame {}): window {}f (-{} / +{})", s.k + 1, r.frame, r.window(),
+                          r.early, r.late);
+                if (s.clicks[s.k].rel >= 0 && s.k < static_cast<int>(s.relMatters.size()) && s.relMatters[s.k]) {
+                    s.dir = RelEarly;
+                    s.off = -1;
+                } else {
+                    advanceClick();
+                }
+                break;
+            case RelEarly: s.dir = RelLate; s.off = 1; break;
+            default:
+                r.relCounted = true;       // the release window is final
+                ++s.version;
+                advanceClick();
+                break;
+        }
+    }
+
+    void stop(std::string const& why) {
+        // every end of a count is written to the Geode log and shown on screen, so it never ends silently
+        log::info("[counter] stopped: {}", why);
+        Notification::create(why.c_str(), NotificationIcon::Info, 3.f)->show();
+        s.phase = Phase::Idle;       // the counting speed ends with the phase (see speedFactor)
+        s.needReset = false;
+        // The last trial left the player somewhere in the level (often past the end, where GD never
+        // completes again because the counter swallowed it). Restart so the level can be played normally.
+        s.restartAfter = true;
+        s.msg = why;
+        s.reached = false;
+        s.lines.clear();
+        ++s.trialSerial;
+        s.trialPath.clear();
+        releaseCps();
+        syncTrial();
+        buildCues();
+        ++s.version;
+    }
+
+    void complete() {
+        buildCues();
+        autosave();          // results are always saved with the replay
+        int fb = s.fallbacks, br = s.broken;
+        std::string extra;
+        if (fb) extra += ", " + std::to_string(fb) + " via restart";
+        if (br) extra += ", " + std::to_string(br) + " not reproducible";
+        stop("Done - " + std::to_string(s.limit - br) + " clicks counted" + extra);
+        FMODAudioEngine::sharedEngine()->playEffect(std::string("ding_9.wav"_spr), 1.f, 1.f, 1.f);
+    }
+
+    void scheduleNext() {
+        while (s.k < s.limit) {
+            if (makeTrial(s.k, s.off, s.dir)) { s.needReset = true; return; }
+            // impossible shift (would cross another input) counts as the end of that side
+            if (s.dir != Control && s.k < static_cast<int>(s.notes.size())) {
+                s.notes[s.k] += std::string(s.notes[s.k].empty() ? "" : ", ") + (s.dir <= DownLate ? "" : "rel") +
+                                (s.off > 0 ? "+" : "") + std::to_string(s.off) + " blocked";
+                log::info("[counter] click {} {}{}{}: not possible (would cross another input)", s.k + 1,
+                          s.dir <= DownLate ? "press " : "release ", s.off > 0 ? "+" : "", s.off);
+            }
+            nextSide();
+        }
+        complete();
+    }
+
+    void finish(bool ok) {
+        if (s.phase == Phase::Baseline) {
+            if (!ok) {
+                // The unchanged replay itself dies at deathFrame (a macro that does not finish the level, e.g. one
+                // recorded only up to some point). Nothing after that point can be survived, so:
+                //  - every click before the death is counted,
+                //  - no click may demand surviving past that frame. Before, the last clicks asked for "survive
+                //    until the next click / 120 ticks", which lay behind the end of the replay - every shift
+                //    "died" there and those clicks always showed 1.
+                int d = s.deathFrame;
+                int usable = 0;
+                while (usable < static_cast<int>(s.clicks.size()) && s.macro[s.clicks[usable].down].frame < d - 1)
+                    ++usable;
+                log::info("[counter] baseline: the replay dies at frame {} (obj {}), {} of {} clicks before it",
+                          d, s.lastDeathId, usable, s.clicks.size());
+                if (usable == 0) { stop("The replay dies before its first click - record a longer run"); return; }
+                s.limit = usable;
+                for (auto& c : s.clicks) c.checkFrame = std::min(c.checkFrame, d);
+            } else {
+                log::info("[counter] baseline: the replay survives, {} clicks to count", s.clicks.size());
+            }
+            int made = 0;
+            for (auto cp : s.cps) if (cp) ++made;
+            log::info("[counter] baseline: {} of {} checkpoints made", made, s.cps.size());
+            s.phase = Phase::Trial;
+            s.k = 0; s.dir = Control; s.off = 0; s.calibIdx = 0;
+        } else if (s.dir == Control) {
+            // control run: the UNCHANGED replay must survive until the next click, otherwise nothing measured
+            // for this click could be trusted
+            int kk = s.k;
+            auto& st = s.cpOk[s.k];
+            std::string died = " (died f" + std::to_string(s.lastDeathFrame) + " obj " + std::to_string(s.lastDeathId) + ")";
+            if (ok) {
+                if (st == -1) {
+                    st = 1;
+                    s.bestShift = calibShift();
+                    s.notes[s.k] = "checkpoint";
+                } else {
+                    st = 2;
+                    s.notes[s.k] = "restart";
+                }
+                s.dir = DownEarly;
+                s.off = -1;
+            } else if (st == -1 && s.calibIdx + 1 < 3) {
+                ++s.calibIdx;                // try the checkpoint again with another frame offset
+            } else if (st == -1) {
+                // the checkpoint cannot reproduce the run: verify a full restart instead (slow but exact)
+                st = 0;
+                ++s.fallbacks;
+                s.notes[s.k] = "checkpoint failed" + died;
+            } else {
+                // even a full restart does not reproduce the recording here: skip this click
+                st = 3;
+                ++s.broken;
+                s.notes[s.k] = "NOT REPRODUCIBLE" + died;
+                s.results[s.k].counted = false;
+                s.results[s.k].relCounted = false;
+                advanceClick();
+            }
+            s.lastTrial = "check " + std::string(ok ? "ok" : "FAILED" + died);
+            log::info("[counter] click {} control run ({}): {}", kk + 1,
+                      st == 1 ? "checkpoint" : st == 2 ? "restart" : st == 0 ? "checkpoint failed -> restart"
+                      : st == 3 ? "not reproducible" : "checkpoint, next offset", s.lastTrial);
+        } else {
+            s.lastTrial = std::string(s.dir <= DownLate ? "click " : "release ") + (s.off > 0 ? "+" : "") +
+                          std::to_string(s.off) + (ok ? " ok" : " died f" + std::to_string(s.lastDeathFrame) +
+                          " obj " + std::to_string(s.lastDeathId));
+            // Copy Info: where each side of the window ended (relative to the press), to check the counter
+            if (!ok) {
+                int press = s.macro[s.clicks[s.k].down].frame;
+                s.notes[s.k] += std::string(s.notes[s.k].empty() ? "" : ", ") + (s.dir <= DownLate ? "" : "rel") +
+                                (s.off > 0 ? "+" : "") + std::to_string(s.off) + " died +" +
+                                std::to_string(s.lastDeathFrame - press) + " obj " + std::to_string(s.lastDeathId) +
+                                " (need +" + std::to_string(s.clicks[s.k].checkFrame - press) + ")";
+                log::info("[counter] click {} {}{}{}: died at +{} (obj {}), needed +{}", s.k + 1,
+                          s.dir <= DownLate ? "press " : "release ", s.off > 0 ? "+" : "", s.off,
+                          s.lastDeathFrame - press, s.lastDeathId, s.clicks[s.k].checkFrame - press);
+            }
+            if (!s.trialPath.empty()) {
+                s.lines.push_back({s.trialPath, ok});
+                if (s.lines.size() > kMaxLines) s.lines.erase(s.lines.begin());
+                ++s.trialSerial;
+            }
+            auto& r = s.results[s.k];
+            if (ok) {
+                switch (s.dir) {
+                    case DownEarly: r.early++; break;
+                    case DownLate: r.late++; break;
+                    case RelEarly: r.relEarly++; break;
+                    default: r.relLate++; break;
+                }
+                s.off += (s.dir % 2 == 0) ? -1 : 1;
+                if (std::abs(s.off) > kMaxSide) nextSide();
+            } else {
+                nextSide();
+            }
+        }
+        s.trialPath.clear();
+        scheduleNext();
+    }
+
+    std::string eta(float sec) {
+        int t = static_cast<int>(sec + 0.5f);
+        if (t >= 60) return "~" + std::to_string(t / 60) + "m " + std::to_string(t % 60) + "s";
+        return "~" + std::to_string(t) + "s";
+    }
+}
+
+// ================= hook-facing API =================
+
+void onLevelEnter(PlayLayer* pl) {
+    if (active()) stop("Stopped");
+    s.levelName = (pl && pl->m_level) ? std::string(pl->m_level->m_levelName) : std::string();
+    s.restartAfter = false;      // a fresh level is already at the start
+    s.armed = s.recording = false;
+    if (s.mode == Mode::Record) {  // Record chosen before entering: start recording from this level's start
+        s.armed = true;
+        s.restartAfter = true;
+    }
+    releaseCps();
+    s.practice.clear();
+    s.practiceCp = nullptr;
+    s.pendingRec.clear();
+    s.lines.clear();
+    s.trialPath.clear();
+    refreshList();
+    s.cursor = 0;
+    s.cueCursor = 0;
+    s.lastCue = -1;
+    ++s.version;
+}
+
+// The level is being left: the saved checkpoints belong to it, so they are freed while it still exists.
+void onLevelExit() {
+    if (active()) stop("Stopped");
+    s.restartAfter = false;
+    finishRecording();           // quitting the level saves what was recorded so far
+    s.armed = s.recording = false;
+    releaseCps();
+    s.practice.clear();
+    s.practiceCp = nullptr;
+    s.pendingRec.clear();
+    s.inStep = false;
+    s.lines.clear();
+    s.trialPath.clear();
+}
+
+bool filterInput(bool, int, bool) {
+    if (active()) return s.injecting;
+    if (playing() && Cfg::get().ignoreInputs) return s.injecting;
+    return true;
+}
+
+// Recording and playback use the SAME frame number: the one taken at the start of the physics step
+// (beforeStep). Playback presses at that same point of the same step, so the bot repeats the run exactly.
+// A click that arrives between two steps (that is how a real mouse / key press usually comes in) only acts on
+// the next step, so it is stamped with that step's frame when the step starts.
+void onInput(GJBaseGameLayer*, bool down, int button, bool p1) {
+    if (!s.recording || s.injecting || button != 1) return;
+    if (s.inStep) s.macro.push_back(recordedInput(s.stepFrame, down, p1));
+    else s.pendingRec.push_back({down, p1});
+}
+
+void afterStep() { s.inStep = false; }
+
+void onStoreCheckpoint(PlayLayer* pl, CheckpointObject* cp) {
+    if (!cp || active()) return;
+    auto& st = s.practice[cp];
+    savePlayer(pl->m_player1, st.first);
+    savePlayer(pl->m_gameState.m_isDualMode ? pl->m_player2 : nullptr, st.second);
+}
+
+void onLoadCheckpoint(PlayLayer*, CheckpointObject* cp) { s.practiceCp = active() ? nullptr : cp; }
+
+void beforeStep(GJBaseGameLayer* l) {
+    int f = frameOf(l);
+    s.stepFrame = f;
+    s.inStep = true;
+    // where the players are at the start of this step (once per frame), stored with every recorded input
+    if (s.recording && f != s.snapFrame) {
+        s.snapFrame = f;
+        takeSnap(l->m_player1, s.snap[0]);
+        takeSnap(l->m_gameState.m_isDualMode ? l->m_player2 : nullptr, s.snap[1]);
+        // the recorded path: where the players are at the start of every tick
+        if (f >= 0 && f < 2000000) {
+            if (static_cast<size_t>(f) >= s.track.size()) s.track.resize(static_cast<size_t>(f) + 1);
+            s.track[f].p[0] = s.snap[0];
+            s.track[f].p[1] = s.snap[1];
+        }
+    }
+    // bot playback: the player is put exactly where the recording had it at this tick
+    if (playing() && f >= 0 && static_cast<size_t>(f) < s.track.size()) {
+        auto& t = s.track[f];
+        auto put = [](PlayerObject* p, S::Snap const& sn) {
+            if (!p || !sn.ok) return;
+            CCPoint pos(sn.x, sn.y);
+            p->m_position = pos;
+            p->setPosition(pos);
+            p->setRotation(sn.rot);
+            p->m_yVelocity = sn.yv;
+        };
+        put(l->m_player1, t.p[0]);
+        if (l->m_gameState.m_isDualMode) put(l->m_player2, t.p[1]);
+    }
+    if (!s.pendingRec.empty()) {
+        if (s.recording) for (auto& [down, p1] : s.pendingRec) s.macro.push_back(recordedInput(f, down, p1));
+        s.pendingRec.clear();
+    }
+    if (active() && s.needReset) return;      // the old run is still going until the reset happens
+    bool baseline = s.phase == Phase::Baseline;
+
+    if (baseline) {
+        if (f != s.lastPathFrame && f % 2 == 0 && l->m_player1) {     // path of the normal run
+            s.lastPathFrame = f;
+            s.path.push_back(l->m_player1->getPosition());
+        }
+        // a checkpoint a few frames before every click, so trials never restart the level
+        auto pl = PlayLayer::get();
+        while (pl && s.nextCp < s.cpFrame.size() && s.cpFrame[s.nextCp] <= f) {
+            if (!s.cps[s.nextCp]) {
+                if (auto cp = pl->createCheckpoint()) {
+                    cp->retain();
+                    s.cps[s.nextCp] = cp;
+                    s.cpAt[s.nextCp] = f;
+                    savePlayer(pl->m_player1, s.cpP1[s.nextCp]);
+                    savePlayer(pl->m_gameState.m_isDualMode ? pl->m_player2 : nullptr, s.cpP2[s.nextCp]);
+                }
+            }
+            ++s.nextCp;
+        }
+    } else if (s.phase == Phase::Trial && f % 2 == 0 && l->m_player1) {
+        s.trialPath.push_back(l->m_player1->getPosition());
+    }
+    // survived until the check frame: success, whatever happens later in the same burst of steps
+    if (active() && s.checkFrame > 0 && f >= s.checkFrame && !s.trialDead) s.reached = true;
+
+    if (active() || playing()) {
+        s.injecting = true;
+        while (s.cursor < s.trial.size() && s.trial[s.cursor].frame <= f) {
+            size_t index = s.cursor++;
+            auto& in = s.trial[index];
+            if (baseline) {
+                auto p = in.p1 ? l->m_player1 : l->m_player2;
+                if (p && in.down && index < s.downToClick.size() && s.downToClick[index] >= 0)
+                    s.clickPos[s.downToClick[index]] = p->getPosition();
+                if (p && !in.down && index < s.relToClick.size() && s.relToClick[index] >= 0) {
+                    int ci = s.relToClick[index];
+                    s.relPos[ci] = p->getPosition();
+                    // a release only changes the path in modes where holding matters (like Antic's Counter):
+                    // ship, wave, robot. Cube / ball / UFO / spider / swing releases are not counted.
+                    s.relMatters[ci] = p->m_isShip || p->m_isDart || p->m_isRobot;
+                }
+            }
+            // bot playback (not counting - counting must keep the physics of the shifted inputs): put the
+            // player exactly where the recording had it, so the run can never drift away from the recording
+            if (!active() && in.fix) applyFix(in.p1 ? l->m_player1 : l->m_player2, in);
+            l->handleButton(in.down, 1, in.p1);
+        }
+        s.injecting = false;
+    }
+
+    // live display: every press / release whose frame is reached now shows its window
+    if (!active() && !s.recording) {
+        while (s.cueCursor < s.cues.size() && s.cues[s.cueCursor].frame <= f) {
+            auto& c = s.cues[s.cueCursor];
+            s.lastCue = static_cast<int>(s.cueCursor);
+            ++s.cueCursor;
+            if (c.frame != f) continue;
+            // the window number is shown bottom right (with the Hz you need, see View.cpp), not in the middle
+            if (Cfg::get().counterSfx) playCue(c.window);
+        }
+    }
+}
+
+bool onDeath(PlayLayer* pl, GameObject* obj) {
+    if (!active()) return false;
+    if (s.reached || s.needReset) return true;     // already decided: deaths after the check frame do not count
+    if (!s.trialDead) {
+        // The death belongs to the physics step that was just processed (stepFrame). The game's frame counter
+        // has already moved on by then: before, the death was stamped one frame too late, so "survive until the
+        // frame where the replay dies" could never be reached - the unchanged replay itself "failed", every click
+        // became NOT REPRODUCIBLE (all 0) or every shift died (window 1).
+        s.deathFrame = s.stepFrame;
+        (void)pl;
+        s.lastDeathFrame = s.deathFrame;
+        s.lastDeathId = obj ? obj->m_objectID : -1;
+    }
+    s.trialDead = true;
+    return true;
+}
+
+bool onComplete(PlayLayer*) {
+    if (s.recording) {
+        finishRecording(true);
+        return false;       // let the real completion happen
+    }
+    if (active()) { s.completed = true; return true; }
+    return false;
+}
+
+// Called after every level reset AND every checkpoint load.
+void onReset(PlayLayer* pl) {
+    if (active()) {
+        // after a checkpoint respawn the game's frame counter may not continue where the checkpoint was
+        // taken: line our frames up with the checkpoint (plus the calibration offset of the control run)
+        s.frameShift = s.pendingCp >= 0 ? s.pendingCp - rawFrame(pl) + calibShift() : 0;
+        s.reached = false;
+        // put back everything the game's checkpoint forgot
+        int i = s.pendingIdx;
+        if (s.pendingCp >= 0 && i >= 0 && i < static_cast<int>(s.cpP1.size())) {
+            loadPlayer(pl->m_player1, s.cpP1[i]);
+            loadPlayer(pl->m_player2, s.cpP2[i]);
+        }
+    } else if (s.recording && s.practiceCp) {
+        // practice respawn while recording: the player continues exactly as it was when the checkpoint was placed
+        auto it = s.practice.find(s.practiceCp);
+        if (it != s.practice.end()) {
+            loadPlayer(pl->m_player1, it->second.first);
+            loadPlayer(pl->m_player2, it->second.second);
+        }
+    }
+    s.pendingRec.clear();        // clicks of the old attempt never leak into the new one
+    s.snapFrame = -1;            // the first step of the new attempt takes a fresh snapshot
+    int f = frameOf(pl);
+    // the restart Record mode does itself always starts the recording (a start position or practice mode can
+    // make the first frame bigger than 1, and then the recording never started before)
+    // Record mode stays on after a recording was saved: the next restart from the start records again
+    bool rearm = s.mode == Mode::Record && !s.recording && !active() && f <= 1;
+    if ((s.armed && (f <= 1 || g_forceArm)) || rearm) {
+        s.armed = false;
+        s.recording = true;
+        s.macro.clear();
+        s.track.clear();
+        s.best.clear();
+        s.bestTrack.clear();
+        s.bestFrame = -1;
+        s.msg = "Recording...";
+        log::info("[counter] recording started at frame {}", f);
+    } else if (s.recording) {
+        // the attempt that just ended is remembered if it got further than every attempt before
+        if (s.stepFrame > s.bestFrame && !s.macro.empty()) {
+            s.best = s.macro;
+            s.bestTrack = s.track;
+            s.bestFrame = s.stepFrame;
+        }
+        // respawn (checkpoint or restart): forget everything after this frame, keep the rest
+        s.macro.erase(std::remove_if(s.macro.begin(), s.macro.end(), [&](Input const& i) { return i.frame >= f; }),
+                      s.macro.end());
+        if (f >= 0 && static_cast<size_t>(f) < s.track.size()) s.track.resize(static_cast<size_t>(f));
+    }
+    syncCursor(f);
+    syncCues(f);
+    s.trialDead = false;
+    s.completed = false;
+    s.lastPathFrame = -1;
+    if (active()) s.trialPath.clear();
+}
+
+void update(PlayLayer* pl) {
+    if (s.restartAfter && !active()) {
+        s.restartAfter = false;
+        g_forceArm = s.armed;
+        pl->resetLevelFromStart();
+        g_forceArm = false;
+        return;
+    }
+    if (!active()) return;
+    if (s.needReset) {
+        s.needReset = false;
+        bool useCp = s.phase == Phase::Trial && s.k < static_cast<int>(s.cps.size()) && s.cps[s.k] &&
+                     (s.cpOk[s.k] == -1 || s.cpOk[s.k] == 1);
+        if (useCp) {
+            // a real practice respawn at OUR checkpoint: resetLevel resets the whole level (orbs, triggers,
+            // moving objects...) and then loads the last checkpoint - exactly what happens when you die
+            s.pendingCp = s.cpAt[s.k];
+            s.pendingIdx = s.k;
+            auto arr = CCArray::create();
+            arr->addObject(s.cps[s.k]);
+            auto oldArr = pl->m_checkpointArray;
+            bool oldPractice = pl->m_isPracticeMode;
+            pl->m_checkpointArray = arr;
+            pl->m_isPracticeMode = true;
+            pl->resetLevel();
+            pl->m_checkpointArray = oldArr;
+            pl->m_isPracticeMode = oldPractice;
+        } else {
+            s.pendingCp = -1;
+            s.pendingIdx = -1;
+            pl->resetLevelFromStart();
+        }
+        return;
+    }
+    if (s.completed || s.reached) finish(true);
+    else if (s.trialDead) finish(false);
+}
+
+bool pendingReset() { return active() && s.needReset; }
+
+// ================= UI-facing API =================
+
+Mode mode() { return s.mode; }
+
+void setMode(Mode m) {
+    if (active()) return;
+    finishRecording();           // switching away from Record keeps what was recorded
+    s.mode = m;
+    s.recording = s.armed = false;
+    if (m == Mode::Record) {
+        // The level restarts from the beginning by itself as soon as you resume; recording starts there.
+        s.armed = true;
+        s.restartAfter = PlayLayer::get() != nullptr;
+        s.msg = "Resume the game - the level restarts and recording begins";
+    } else if (m == Mode::Playback) {
+        if (s.macro.empty()) loadSelected();     // after a restart of the game nothing is in memory yet
+        applyReplayTps();                        // play at the TPS it was recorded at
+        syncTrial();
+        auto pl = PlayLayer::get();
+        syncCursor(pl ? frameOf(pl) : 0);
+        s.msg = s.macro.empty() ? "Nothing to play - load or record a replay" : "Playback on";
+    } else {
+        s.msg = "Idle";
+    }
+}
+
+// name for a new replay of this level ("Level", "Level (1)", ...)
+std::string suggestedReplayName() { return uniqueLevelName(); }
+
+// Count Macro. Before, it silently did nothing when the replay was not in memory (after restarting the game,
+// or when Record mode had started a new, still empty recording) - while the menu said "counting runs
+// automatically". Now: a running recording is saved first, then the selected replay is read from its file,
+// and the returned message says exactly what happens.
+std::string startCounting() {
+    if (active()) return "Already counting";
+    finishRecording();                   // Record mode: save what was recorded (the furthest attempt)
+    if (s.mode != Mode::Disabled) s.mode = Mode::Disabled;    // no Record / Playback while counting
+    if (!loadSelected() && s.macro.empty()) {
+        s.msg = "No replay - Replay tab: Record, play, then Count";
+        log::info("[counter] count: no replay");
+        return s.msg;
+    }
+    buildClicks();
+    if (s.clicks.empty()) {
+        s.msg = "\"" + currentName() + "\" has no clicks - record a longer run";
+        log::info("[counter] count: replay \"{}\" has {} inputs but no clicks", currentName(), s.macro.size());
+        return s.msg;
+    }
+    s.armed = s.recording = false;
+    s.cues.clear();
+    s.cueCursor = 0;
+    s.lastCue = -1;
+    releaseCps();
+    size_t nc = s.clicks.size();
+    s.cps.assign(nc, nullptr);
+    s.cpFrame.assign(nc, 0);
+    s.cpAt.assign(nc, 0);
+    s.cpP1.assign(nc, PState{});
+    s.cpP2.assign(nc, PState{});
+    s.cpOk.assign(nc, -1);
+    s.relMatters.assign(nc, 0);
+    for (size_t i = 0; i < nc; ++i) {
+        int down = s.clicks[i].down;
+        int cpf = std::max(0, s.macro[down].frame - kMaxSide - 2);
+        // never respawn while the button is still held from the previous click (a respawn forgets the hold):
+        // move the checkpoint after that click's release
+        for (int j = down - 1; j >= 0; --j) {
+            if (s.macro[j].p1 != s.macro[down].p1) continue;
+            if (!s.macro[j].down) cpf = std::max(cpf, std::min(s.macro[j].frame + 1, s.macro[down].frame));
+            break;
+        }
+        s.cpFrame[i] = cpf;
+    }
+    s.fallbacks = 0;
+    s.broken = 0;
+    s.notes.assign(nc, "");
+    s.lastTrial.clear();
+    s.bestShift = 0;
+    s.calibIdx = 0;
+    s.reached = false;
+    s.path.clear();
+    s.lines.clear();
+    ++s.trialSerial;
+    s.trialPath.clear();
+    s.lastPathFrame = -1;
+    s.limit = static_cast<int>(s.clicks.size());
+    s.deathFrame = 0;
+    s.restartAfter = false;
+    s.phase = Phase::Baseline;
+    makeTrial(-1, 0, DownEarly);
+    s.needReset = true;
+    s.t0 = std::chrono::steady_clock::now();
+    s.msg = "Counting";
+    ++s.version;
+    std::string tpsNote = applyReplayTps();     // count at the TPS the replay was recorded at
+    log::info("[counter] count started: \"{}\", {} inputs, {} clicks, {} TPS", currentName(), s.macro.size(), nc,
+              currentTpsInt());
+    return "Counting " + std::to_string(nc) + " clicks of \"" + currentName() + "\"" + tpsNote +
+           " - close the menu and resume";
+}
+
+// counting no longer speeds up time (that only made each frame take bigger steps); Hooks.cpp instead runs
+// many game steps per frame while counting
+float speedFactor() { return 1.f; }
+
+void cancelCounting() { if (active()) stop("Stopped"); }
+void abortCounting(std::string const& why) { if (active()) stop(why); }
+
+bool isRecording() { return s.recording || s.armed; }
+bool botPlaying() { return s.mode == Mode::Playback && !s.macro.empty(); }
+bool isCounting() { return active(); }
+bool baselineRunning() { return s.phase == Phase::Baseline; }
+
+std::string countingText() {
+    if (!active()) return "";
+    int n = s.phase == Phase::Baseline ? static_cast<int>(s.clicks.size()) : s.limit;
+    if (s.phase == Phase::Baseline) return "Preparing.. 0/" + std::to_string(n) + "\nETA ~?";
+    float el = std::chrono::duration<float>(std::chrono::steady_clock::now() - s.t0).count();
+    std::string e = s.k > 0 ? eta(el / s.k * (n - s.k)) : std::string("~?");
+    std::string how;
+    if (s.k < static_cast<int>(s.cpOk.size())) {
+        int st = s.cpOk[s.k];
+        how = st == 1 ? "checkpoint" : st == -1 ? "checking" : "restart";
+    }
+    return "Counting.. " + std::to_string(s.k) + "/" + std::to_string(n) + "  (" + how + ")\nETA " + e +
+           "\n" + s.lastTrial;
+}
+
+std::string statusText() {
+    if (s.armed) return "Record ready - resume, the level restarts and recording begins";
+    if (s.recording) return "Recording... " + std::to_string(s.macro.size()) + " inputs";
+    if (active()) {
+        auto t = countingText();
+        std::replace(t.begin(), t.end(), '\n', ' ');
+        return t;
+    }
+    return s.msg;
+}
+
+std::string macroInfo() {
+    std::string state = s.recording ? "Recording" : s.mode == Mode::Playback ? "Playing"
+                      : active() ? "Counting" : "Loaded";
+    return state + "  -  " + std::to_string(s.macro.size()) + " inputs, recorded at " +
+           std::to_string(s.replayTps) + " TPS";
+}
+
+std::string summaryText() {
+    std::vector<size_t> idx;
+    float sum = 0.f;
+    for (size_t i = 0; i < s.results.size(); ++i) {
+        if (!s.results[i].counted) continue;
+        idx.push_back(i);
+        sum += s.results[i].window();
+    }
+    if (idx.empty()) return "No counted windows yet";
+    std::sort(idx.begin(), idx.end(), [](size_t a, size_t b) { return s.results[a].window() < s.results[b].window(); });
+    std::ostringstream o;
+    char buf[96];
+    std::snprintf(buf, sizeof buf, "%d clicks   average window %.1f f\nTightest clicks:\n",
+                  static_cast<int>(idx.size()), sum / idx.size());
+    o << buf;
+    for (size_t n = 0; n < std::min<size_t>(2, idx.size()); ++n) {
+        auto& r = s.results[idx[n]];
+        std::snprintf(buf, sizeof buf, "#%d  frame %d   %df  (-%d / +%d)\n", static_cast<int>(idx[n]) + 1, r.frame,
+                      r.window(), r.early, r.late);
+        o << buf;
+    }
+    return o.str();
+}
+
+std::string infoText() {
+    std::ostringstream o;
+    o << "Replay: " << currentName() << "\n" << s.msg << "\n" << summaryText() << "\nAll clicks:\n";
+    for (size_t i = 0; i < s.results.size(); ++i) {
+        auto& r = s.results[i];
+        std::string note = i < s.notes.size() ? s.notes[i] : "";
+        if (!r.counted && note.empty()) continue;
+        o << "#" << (i + 1) << "  frame " << r.frame;
+        if (r.counted) o << "  click " << r.window() << "f (-" << r.early << " / +" << r.late << ")";
+        if (r.relCounted) o << "  release " << r.relWindow() << "f (-" << r.relEarly << " / +" << r.relLate << ")";
+        if (!note.empty()) o << "  [" << note << "]";
+        o << "\n";
+    }
+    return o.str();
+}
+
+std::vector<Result> const& results() { return s.results; }
+std::vector<Cue> const& cues() { return s.cues; }
+std::vector<Cue> countedCues() { return collectCues(); }
+size_t cueCursor() { return s.cueCursor; }
+int lastCue() { return s.lastCue; }
+std::vector<CCPoint> const& pathPoints() { return s.path; }
+std::vector<TrialLine> const& trialLines() { return s.lines; }
+std::vector<CCPoint> const& currentTrialPath() { return s.trialPath; }
+int version() { return s.version; }
+int trialSerial() { return s.trialSerial; }
+
+// ---------- replay files ----------
+
+std::string currentName() {
+    if (s.names.empty()) refreshList();
+    return hasSelection() ? s.names[s.sel] : std::string("(none)");
+}
+
+void selectReplay(int delta) {
+    refreshList();
+    if (s.names.empty()) return;
+    int n = static_cast<int>(s.names.size());
+    s.sel = ((s.sel + delta) % n + n) % n;
+    Mod::get()->setSavedValue<std::string>("replayName", s.names[s.sel]);
+}
+
+std::string newReplay(std::string const& rawName) {
+    std::string name = rawName;
+    while (!name.empty() && name.back() == ' ') name.pop_back();
+    while (!name.empty() && name.front() == ' ') name.erase(name.begin());
+    if (name.empty()) return "Enter a name first";
+    refreshList();
+    if (std::find(s.names.begin(), s.names.end(), name) != s.names.end()) return "A replay with that name exists";
+    s.macro.clear(); s.clicks.clear(); s.results.clear(); s.cues.clear(); s.track.clear();
+    s.clickPos.clear(); s.relPos.clear(); s.path.clear(); s.downToClick.clear(); s.relToClick.clear();
+    s.cueCursor = 0;
+    s.lastCue = -1;
+    s.replayTps = currentTpsInt();
+    syncTrial();
+    s.cursor = 0;
+    ++s.version;
+    (void)utils::file::writeString(replayPath(name), encode());
+    Mod::get()->setSavedValue<std::string>("replayName", name);
+    refreshList();
+    s.msg = "Created " + name;
+    return "Created \"" + name + "\"";
+}
+
+std::string saveReplay() {
+    refreshList();
+    if (!hasSelection()) return "Create a replay with New first";
+    autosave();
+    return "Saved \"" + s.names[s.sel] + "\"";
+}
+
+std::string loadReplay() {
+    refreshList();
+    if (!hasSelection()) return "No replay selected";
+    if (!loadSelected()) return "Could not read the file";
+    if (auto pl = PlayLayer::get()) syncCues(frameOf(pl));
+    s.msg = "Loaded " + s.names[s.sel];
+    return "Loaded \"" + s.names[s.sel] + "\" (" + std::to_string(s.clicks.size()) + " clicks)";
+}
+
+std::string deleteReplay() {
+    refreshList();
+    if (!hasSelection()) return "No replay selected";
+    std::string name = s.names[s.sel];
+    std::remove(replayPath(name).string().c_str());
+    s.sel = 0;
+    Mod::get()->setSavedValue<std::string>("replayName", "");
+    refreshList();
+    return "Deleted \"" + name + "\"";
+}
+
+void openReplaysFolder() {
+    (void)utils::file::openFolder(replaysDir());
+}
+
+// ---------- window sounds ----------
+// Your own sounds: put 1.wav, 2.wav, 3.wav and 4.wav (or .ogg / .mp3) into <save dir>/sounds. A window of 5 frames
+// or more plays sound 4 one semitone higher per extra frame. Without your files the built-in sounds are used.
+namespace {
+    asp::fs::Path soundsDir() {
+        auto d = Mod::get()->getSaveDir();
+        d /= "sounds";
+        (void)utils::file::createDirectoryAll(d);
+        return d;
+    }
+    // full path of your sound n (1..4), or "" when there is none
+    std::string customSound(int n) {
+        static std::string cache[5];
+        static bool looked[5] = {};
+        static auto lastLook = std::chrono::steady_clock::now();
+        // look again every few seconds, so files added while the game runs are picked up
+        if (std::chrono::steady_clock::now() - lastLook > std::chrono::seconds(5)) {
+            for (auto& l : looked) l = false;
+            lastLook = std::chrono::steady_clock::now();
+        }
+        if (n < 1 || n > 4) return "";
+        if (!looked[n]) {
+            looked[n] = true;
+            cache[n].clear();
+            for (char const* ext : {".wav", ".ogg", ".mp3"}) {
+                auto p = soundsDir();
+                p /= (std::to_string(n) + ext);
+                if (std::filesystem::exists(std::filesystem::path(p.string()))) { cache[n] = p.string(); break; }
+            }
+        }
+        return cache[n];
+    }
+}
+
+void openSoundsFolder() {
+    (void)utils::file::openFolder(soundsDir());
+}
+
+void playCue(int window) {
+    int w = std::max(1, window);
+    int base = std::min(w, 4);
+    // above 4 frames: the 4 frame sound, one semitone higher for every extra frame
+    float pitch = w > 4 ? std::pow(2.f, (w - 4) / 12.f) : 1.f;
+    std::string path = customSound(base);
+    if (path.empty()) {
+        auto name = "ding_" + std::to_string(base) + ".wav";
+        path = std::string(Mod::get()->expandSpriteName(name.c_str()));
+    }
+    FMODAudioEngine::sharedEngine()->playEffect(path, pitch, 1.f, 1.f);
+}
+
+} // namespace kt::counter

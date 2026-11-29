@@ -158,6 +158,7 @@ class $modify(KtPlayLayer, PlayLayer) {
         PlayLayer::resetLevel();
         kt::hitbox::reset();
         kt::noclip::reset();
+        kt::autoclick::reset();
         kt::counter::onReset(this);
         kt::counter::onLoadCheckpoint(this, nullptr);
         kt::practice::sync(this);
@@ -203,6 +204,7 @@ class $modify(KtBaseLayer, GJBaseGameLayer) {
             if (c.noclip) kt::noclip::onStep();
         }
         kt::counter::beforeStep(this);
+        if (!isHalfTick) kt::autoclick::onStep(this);    // inside the step: recorded like a real click
         GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
         kt::counter::afterStep();
         // hitbox trail / center line: one point per physics tick (so it follows the TPS), also while counting
@@ -215,6 +217,9 @@ class $modify(KtBaseLayer, GJBaseGameLayer) {
         if (!kt::counter::filterInput(down, button, isPlayer1)) return;
         kt::counter::onInput(this, down, button, isPlayer1);
         GJBaseGameLayer::handleButton(down, button, isPlayer1);
+        // hitborders: a dot on the yellow line at every click / release of player 1
+        if (button == 1 && isPlayer1 && g_ready && static_cast<GJBaseGameLayer*>(g_ready) == this && !g_fastForward)
+            kt::hitbox::onClick(g_ready);
     }
 
     // Window counter: as many game steps per rendered frame as fit into ~14 ms. Each run that finishes is
@@ -312,7 +317,8 @@ class $modify(KtKeyboard, CCKeyboardDispatcher) {
         if (!scene || typeinfo_cast<CCTransitionScene*>(scene)) return false;    // scene still changing
         if (auto pl = PlayLayer::get()) {
             bool finished = pl->m_hasCompletedLevel || pl->m_levelEndAnimationStarted;
-            if (!pl->m_isPaused && !finished) return false;                      // playing
+            // playing (counting is not playing: T opens the menu so you can press Stop)
+            if (!pl->m_isPaused && !finished && !kt::counter::isCounting()) return false;
         }
         if (auto el = LevelEditorLayer::get(); el && el->m_playbackMode == PlaybackMode::Playing) return false;
         return true;

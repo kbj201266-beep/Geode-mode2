@@ -135,6 +135,11 @@ namespace {
         struct Snap { float x = 0.f, y = 0.f, rot = 0.f; double yv = 0.0; bool ok = false; };
         Snap snap[2];
         int snapFrame = -1;
+        // The whole recorded path, one entry per tick (index = frame): playback puts the player exactly there
+        // every tick, so the bot follows the recording exactly - nothing can drift between two clicks.
+        struct TrackPt { Snap p[2]; };
+        std::vector<TrackPt> track;
+        std::vector<TrackPt> bestTrack;      // the path of the furthest attempt (see best)
 
         std::vector<Input> trial;           // what is injected (macro for playback, shifted macro for counting)
         size_t cursor = 0;
@@ -318,6 +323,18 @@ namespace {
         o << '\n';
         // 8: TPS the replay was recorded at
         o << s.replayTps << '\n';
+        // 9: the recorded path, one entry per tick: "x,y,yv,rot" (player 1) [ "|x,y,yv,rot" (player 2) ] ";"
+        for (auto& t : s.track) {
+            if (!t.p[0].ok) { o << "-;"; continue; }
+            std::snprintf(fb, sizeof fb, "%.9g,%.9g,%.17g,%.9g", t.p[0].x, t.p[0].y, t.p[0].yv, t.p[0].rot);
+            o << fb;
+            if (t.p[1].ok) {
+                std::snprintf(fb, sizeof fb, "|%.9g,%.9g,%.17g,%.9g", t.p[1].x, t.p[1].y, t.p[1].yv, t.p[1].rot);
+                o << fb;
+            }
+            o << ';';
+        }
+        o << '\n';
         return o.str();
     }
 
@@ -344,7 +361,31 @@ namespace {
             else if (ch != '\r') cur += ch;
         }
         if (!cur.empty()) lines.push_back(cur);
-        while (lines.size() < 8) lines.emplace_back();
+        while (lines.size() < 9) lines.emplace_back();
+        // recorded path (replays from before v1.5 have none: they play with the per-click fix only)
+        s.track.clear();
+        {
+            auto& str = lines[8];
+            size_t pos = 0;
+            while (pos < str.size()) {
+                auto end = str.find(';', pos);
+                if (end == std::string::npos) break;
+                S::TrackPt t;
+                auto part = str.substr(pos, end - pos);
+                auto bar = part.find('|');
+                auto one = [](std::string const& txt, S::Snap& sn) {
+                    float x, y, rot;
+                    double yv;
+                    if (std::sscanf(txt.c_str(), "%f,%f,%lf,%f", &x, &y, &yv, &rot) == 4) {
+                        sn.x = x; sn.y = y; sn.yv = yv; sn.rot = rot; sn.ok = true;
+                    }
+                };
+                one(part.substr(0, bar), t.p[0]);
+                if (bar != std::string::npos) one(part.substr(bar + 1), t.p[1]);
+                s.track.push_back(t);
+                pos = end + 1;
+            }
+        }
         s.replayTps = 240;
         if (!lines[7].empty()) {
             int t = 0;
@@ -448,9 +489,8 @@ namespace {
         (void)utils::file::writeString(replayPath(s.names[s.sel]), encode());
     }
 
-    // A recording is saved under the level's name (one replay per level) and that replay gets selected, so the
-    // window counter always counts what you just recorded.
-    void selectLevelReplay() {
+    // A free replay name made from the level's name: "Level", then "Level (1)", "Level (2)" ...
+    std::string uniqueLevelName() {
         // the level name is remembered on entering (the level may already be going away here)
         std::string base = s.levelName.empty() ? std::string("replay") : s.levelName;
         std::string name;
@@ -461,8 +501,17 @@ namespace {
         if (name.empty()) name = "replay";
         if (name.size() > 24) name.resize(24);
         refreshList();
-        if (std::find(s.names.begin(), s.names.end(), name) == s.names.end())
-            (void)utils::file::writeString(replayPath(name), "");
+        std::string unique = name;
+        for (int i = 1; std::find(s.names.begin(), s.names.end(), unique) != s.names.end(); ++i)
+            unique = name + " (" + std::to_string(i) + ")";
+        return unique;
+    }
+
+    // Every recording is saved as a NEW replay named after the level (an existing one is never overwritten),
+    // and that replay gets selected, so the window counter counts what you just recorded.
+    void selectLevelReplay() {
+        std::string name = uniqueLevelName();
+        (void)utils::file::writeString(replayPath(name), "");
         Mod::get()->setSavedValue<std::string>("replayName", name);
         refreshList();
         for (int i = 0; i < static_cast<int>(s.names.size()); ++i) if (s.names[i] == name) s.sel = i;
@@ -470,16 +519,19 @@ namespace {
 
     // Ends a recording and ALWAYS saves it - when the level is completed, but also when you quit the level,
     // switch the mode, press Count Macro, or never finished (practice runs usually never reach 100%).
-    // Not completed: the attempt that got furthest is saved. Record mode switches itself off afterwards, so a
-    // later visit to the level never starts a new recording that overwrites this one.
+    // Not completed: the attempt that got furthest is saved. Record mode stays on: the next restart from the
+    // start records again, into a new replay (Level (1), Level (2) ...).
     bool g_forceArm = false;     // the restart done by Record mode itself starts the recording, whatever frame
     void finishRecording(bool completed = false) {
         if (!s.recording) { s.armed = false; return; }
         s.recording = false;
         s.armed = false;
-        if (s.mode == Mode::Record) s.mode = Mode::Disabled;
-        if (!completed && s.bestFrame > s.stepFrame && !s.best.empty()) s.macro = s.best;
+        if (!completed && s.bestFrame > s.stepFrame && !s.best.empty()) {
+            s.macro = s.best;
+            s.track = s.bestTrack;
+        }
         s.best.clear();
+        s.bestTrack.clear();
         s.bestFrame = -1;
         if (s.macro.empty()) {
             s.msg = "Nothing recorded";
@@ -812,6 +864,26 @@ void beforeStep(GJBaseGameLayer* l) {
         s.snapFrame = f;
         takeSnap(l->m_player1, s.snap[0]);
         takeSnap(l->m_gameState.m_isDualMode ? l->m_player2 : nullptr, s.snap[1]);
+        // the recorded path: where the players are at the start of every tick
+        if (f >= 0 && f < 2000000) {
+            if (static_cast<size_t>(f) >= s.track.size()) s.track.resize(static_cast<size_t>(f) + 1);
+            s.track[f].p[0] = s.snap[0];
+            s.track[f].p[1] = s.snap[1];
+        }
+    }
+    // bot playback: the player is put exactly where the recording had it at this tick
+    if (playing() && f >= 0 && static_cast<size_t>(f) < s.track.size()) {
+        auto& t = s.track[f];
+        auto put = [](PlayerObject* p, S::Snap const& sn) {
+            if (!p || !sn.ok) return;
+            CCPoint pos(sn.x, sn.y);
+            p->m_position = pos;
+            p->setPosition(pos);
+            p->setRotation(sn.rot);
+            p->m_yVelocity = sn.yv;
+        };
+        put(l->m_player1, t.p[0]);
+        if (l->m_gameState.m_isDualMode) put(l->m_player2, t.p[1]);
     }
     if (!s.pendingRec.empty()) {
         if (s.recording) for (auto& [down, p1] : s.pendingRec) s.macro.push_back(recordedInput(f, down, p1));
@@ -935,11 +1007,15 @@ void onReset(PlayLayer* pl) {
     int f = frameOf(pl);
     // the restart Record mode does itself always starts the recording (a start position or practice mode can
     // make the first frame bigger than 1, and then the recording never started before)
-    if (s.armed && (f <= 1 || g_forceArm)) {
+    // Record mode stays on after a recording was saved: the next restart from the start records again
+    bool rearm = s.mode == Mode::Record && !s.recording && !active() && f <= 1;
+    if ((s.armed && (f <= 1 || g_forceArm)) || rearm) {
         s.armed = false;
         s.recording = true;
         s.macro.clear();
+        s.track.clear();
         s.best.clear();
+        s.bestTrack.clear();
         s.bestFrame = -1;
         s.msg = "Recording...";
         log::info("[counter] recording started at frame {}", f);
@@ -947,11 +1023,13 @@ void onReset(PlayLayer* pl) {
         // the attempt that just ended is remembered if it got further than every attempt before
         if (s.stepFrame > s.bestFrame && !s.macro.empty()) {
             s.best = s.macro;
+            s.bestTrack = s.track;
             s.bestFrame = s.stepFrame;
         }
         // respawn (checkpoint or restart): forget everything after this frame, keep the rest
         s.macro.erase(std::remove_if(s.macro.begin(), s.macro.end(), [&](Input const& i) { return i.frame >= f; }),
                       s.macro.end());
+        if (f >= 0 && static_cast<size_t>(f) < s.track.size()) s.track.resize(static_cast<size_t>(f));
     }
     syncCursor(f);
     syncCues(f);
@@ -1026,6 +1104,9 @@ void setMode(Mode m) {
         s.msg = "Idle";
     }
 }
+
+// name for a new replay of this level ("Level", "Level (1)", ...)
+std::string suggestedReplayName() { return uniqueLevelName(); }
 
 // Count Macro. Before, it silently did nothing when the replay was not in memory (after restarting the game,
 // or when Record mode had started a new, still empty recording) - while the menu said "counting runs
@@ -1159,7 +1240,7 @@ std::string summaryText() {
     std::snprintf(buf, sizeof buf, "%d clicks   average window %.1f f\nTightest clicks:\n",
                   static_cast<int>(idx.size()), sum / idx.size());
     o << buf;
-    for (size_t n = 0; n < std::min<size_t>(3, idx.size()); ++n) {
+    for (size_t n = 0; n < std::min<size_t>(2, idx.size()); ++n) {
         auto& r = s.results[idx[n]];
         std::snprintf(buf, sizeof buf, "#%d  frame %d   %df  (-%d / +%d)\n", static_cast<int>(idx[n]) + 1, r.frame,
                       r.window(), r.early, r.late);
@@ -1217,7 +1298,7 @@ std::string newReplay(std::string const& rawName) {
     if (name.empty()) return "Enter a name first";
     refreshList();
     if (std::find(s.names.begin(), s.names.end(), name) != s.names.end()) return "A replay with that name exists";
-    s.macro.clear(); s.clicks.clear(); s.results.clear(); s.cues.clear();
+    s.macro.clear(); s.clicks.clear(); s.results.clear(); s.cues.clear(); s.track.clear();
     s.clickPos.clear(); s.relPos.clear(); s.path.clear(); s.downToClick.clear(); s.relToClick.clear();
     s.cueCursor = 0;
     s.lastCue = -1;

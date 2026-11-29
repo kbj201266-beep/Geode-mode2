@@ -27,7 +27,7 @@ jobs:
       - name: Build the mod
         uses: geode-sdk/build-geode-mod@main
         with:
-          sdk: nightly
+          sdk: given              # the Geode version written in mod.json (nightly broke when Geode moved to 6.1)
           combine: true
           target: ${{ matrix.config.target }}
 

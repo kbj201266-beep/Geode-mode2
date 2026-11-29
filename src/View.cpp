@@ -207,7 +207,9 @@ namespace {
         g_ringsCh.cull(pl);
     }
 
-    // ---- top right: the last reached window, 2 decimals ----
+    // ---- bottom right: the last reached window and the refresh rate (Hz) you need to hit it ----
+    // A window of w ticks at T TPS lasts w / T seconds; your inputs arrive once per frame, so you need at
+    // least T / w frames per second (Hz) to be sure one of them lands inside it.
     CCLabelBMFont* g_last = nullptr;
     int g_lastShown = -2;
     int g_lastVersion = -1;
@@ -224,8 +226,9 @@ namespace {
             auto win = CCDirector::get()->getWinSize();
             g_last = CCLabelBMFont::create("", "bigFont.fnt");
             g_last->setScale(0.45f);
-            g_last->setAnchorPoint({1.f, 0.5f});
-            g_last->setPosition({win.width - 10.f, win.height - 46.f});
+            g_last->setAnchorPoint({1.f, 0.f});
+            g_last->setAlignment(kCCTextAlignmentRight);
+            g_last->setPosition({win.width - 8.f, 52.f});     // bottom right, above the small info text
             pl->m_uiLayer->addChild(g_last, 95);
             g_lastShown = -2;
         }
@@ -234,8 +237,11 @@ namespace {
         g_lastShown = idx;
         g_lastVersion = counter::version();
         auto& c = all[idx];
-        char buf[64];
-        std::snprintf(buf, sizeof buf, "%s%df  %.2fms", c.release ? "rel " : "", c.window, c.window * tickMs());
+        char buf[96];
+        float tps = Cfg::get().currentTps();
+        int hz = static_cast<int>(std::ceil(tps / std::max(1, c.window) - 0.001f));
+        std::snprintf(buf, sizeof buf, "%s%df  (%.2fms)\npassable at %dHz+", c.release ? "release " : "", c.window,
+                      c.window * tickMs(), hz);
         g_last->setString(buf);
         g_last->setColor(colorFor(c.window));
     }
@@ -395,7 +401,7 @@ void update(PlayLayer* pl) {
     updateCounting(pl, counting);       // the counting progress is always shown, whatever the overlay switch
     updatePath(pl, c.counterOverlay);
     updateRings(pl, c.counterOverlay);
-    updateLast(pl, c.counterOverlay && !counting);
+    updateLast(pl, c.counterHud && !counting);     // "Window cue on screen" (Display tab)
     updateStats(pl, c.counterList);
 }
 

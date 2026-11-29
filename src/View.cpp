@@ -233,16 +233,16 @@ namespace {
         auto& c = all[idx];
         char buf[128];
         float tps = Cfg::get().currentTps();
+        // The exact click rate: a window that lasts L seconds is always hit when your inputs come at least every
+        // L seconds, so Hz = 1 / L = TPS / (window in frames) - shown with decimals, not rounded.
         if (c.exact > 0.001f) {
-            // Decimal windows (like the reference): whole frames, the exact length, in ms, and the click rate
-            // (Hz) that is sure to land one input inside it
-            int hz = static_cast<int>(std::ceil(tps / c.exact - 0.001f));
-            std::snprintf(buf, sizeof buf, "%s%df  (%.3f)\n%.3f ms\n%d Hz", c.release ? "release " : "", c.window,
-                          c.exact, c.exact * tickMs(), hz);
+            // Decimal windows (like the reference): whole frames, the exact length, in ms, and the Hz
+            std::snprintf(buf, sizeof buf, "%s%df  (%.3f)\n%.3f ms\n%.3f Hz", c.release ? "release " : "", c.window,
+                          c.exact, c.exact * tickMs(), tps / c.exact);
         } else {
-            int hz = static_cast<int>(std::ceil(tps / std::max(1, c.window) - 0.001f));
-            std::snprintf(buf, sizeof buf, "%s%df  (%.2fms)\npassable at %dHz+", c.release ? "release " : "",
-                          c.window, c.window * tickMs(), hz);
+            float w = static_cast<float>(std::max(1, c.window));
+            std::snprintf(buf, sizeof buf, "%s%df\n%.3f ms\n%.3f Hz", c.release ? "release " : "", c.window,
+                          w * tickMs(), tps / w);
         }
         g_last->setString(buf);
         g_last->setColor(colorFor(c.window));
@@ -351,19 +351,14 @@ namespace {
         if (g_linesSerial != counter::trialSerial()) {
             g_linesSerial = counter::trialSerial();
             g_lines->clear();
+            // only the runs that died are drawn (red). The white lines (runs that survived, the run going on
+            // right now) are not drawn any more.
+            ccColor4F red{1.f, 0.35f, 0.45f, 0.75f};
             for (auto& l : counter::trialLines()) {
-                ccColor4F col = l.ok ? ccColor4F{1.f, 1.f, 1.f, 0.75f} : ccColor4F{1.f, 0.35f, 0.45f, 0.75f};
-                for (size_t i = 1; i < l.pts.size(); ++i) g_lines->drawSegment(l.pts[i - 1], l.pts[i], 0.8f, col);
+                if (l.ok) continue;
+                for (size_t i = 1; i < l.pts.size(); ++i) g_lines->drawSegment(l.pts[i - 1], l.pts[i], 0.8f, red);
             }
         }
-        auto& cur = counter::currentTrialPath();
-        if (cur.size() < g_curDrawn) {
-            g_cur->clear();
-            g_curDrawn = 0;
-        }
-        for (size_t i = std::max<size_t>(1, g_curDrawn); i < cur.size(); ++i)
-            g_cur->drawSegment(cur[i - 1], cur[i], 0.8f, {1.f, 1.f, 1.f, 0.95f});
-        g_curDrawn = cur.size();
 
         auto t = counter::countingText();
         if (t != g_textStr) {
@@ -404,7 +399,7 @@ void update(PlayLayer* pl) {
     auto& c = Cfg::get();
     bool counting = counter::isCounting();
     updateCounting(pl, counting);       // the counting progress is always shown, whatever the overlay switch
-    updatePath(pl, c.counterOverlay);
+    updatePath(pl, false);              // the white path line of the replay is not drawn any more
     updateRings(pl, c.counterOverlay);
     updateLast(pl, c.counterHud && !counting);     // "Window cue on screen" (Display tab)
     updateStats(pl, c.counterList);

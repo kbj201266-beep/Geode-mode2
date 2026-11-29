@@ -1550,7 +1550,11 @@ std::string infoText() {
         std::string note = i < s.notes.size() ? s.notes[i] : "";
         if (!r.counted && note.empty()) continue;
         o << "#" << (i + 1) << "  frame " << r.frame;
-        auto dec = [](float v) { return v >= 0 ? fmt::format(" = {:.3f}f", v) : std::string(); };
+        // decimal window, and the exact click rate needed for it (TPS / window)
+        float tpsNow = Cfg::get().currentTps();
+        auto dec = [tpsNow](float v) {
+            return v > 0.001f ? fmt::format(" = {:.3f}f, {:.3f} Hz", v, tpsNow / v) : std::string();
+        };
         if (r.counted) {
             if (shownWindow(r.window()))
                 o << "  click " << r.window() << "f (-" << r.early << " / +" << r.late << ")" << dec(r.exactWindow());

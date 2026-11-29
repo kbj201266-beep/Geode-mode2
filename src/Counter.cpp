@@ -57,7 +57,15 @@ namespace {
 
     enum class Phase { Idle, Baseline, Trial };
     // sides of one click: 0 click earlier, 1 click later, 2 release earlier, 3 release later, 4 control (unchanged)
-    enum Side { DownEarly = 0, DownLate = 1, RelEarly = 2, RelLate = 3, Control = 4 };
+    // 5..8: the same four edges measured with decimals (see "Decimal windows" below)
+    enum Side { DownEarly = 0, DownLate = 1, RelEarly = 2, RelLate = 3, Control = 4,
+                RefDownEarly = 5, RefDownLate = 6, RefRelEarly = 7, RefRelLate = 8 };
+    bool isRefine(int side) { return side >= RefDownEarly; }
+
+    // Decimal windows: after the whole-frame edge of a side is found (frame N works, N+1 dies), the edge is
+    // searched between them with kSub physics steps per frame (8 -> 1/8 frame = 0.52 ms at 240 TPS), like an
+    // input between two frames (Click Between Frames). Binary search: 3 extra runs per edge.
+    constexpr int kSub = 8;
 
     constexpr int kSurvive = 120;        // a shifted run must also survive this many ticks after the input
 
@@ -161,6 +169,11 @@ namespace {
         bool canFix = false;                 // the replay has a recorded path or frame fixes
         int glitches = 0;                    // deaths the baseline passed because the recording passed there
         int k = 0, dir = 0, off = 0;
+        // decimal windows: the running trial steps kSub times per frame; its frames are counted by the mod itself
+        bool refining = false;
+        int refLo = 0, refHi = kSub, refMid = kSub / 2;   // binary search, in 1/kSub frames past the whole edge
+        int refBase = 0, refStep = 0;        // sub-frame of the first step after the respawn, steps run since
+        bool sideDied = false;               // the whole-frame search of this side ended with a death
         int limit = 0;                       // clicks that can be counted (all, or those before the replay dies)
         int deathFrame = 0;
         std::chrono::steady_clock::time_point t0;
@@ -194,7 +207,11 @@ namespace {
         }
         g_lastProg = p;
     }
-    int frameOf(GJBaseGameLayer* l) { return rawFrame(l) + (s.phase != Phase::Idle ? s.frameShift : 0); }
+    int frameOf(GJBaseGameLayer* l) {
+        // decimal trial: frames are 1/kSub of a frame, counted by the counting burst itself (one per step)
+        if (s.refining && s.phase == Phase::Trial) return s.refBase + s.refStep;
+        return rawFrame(l) + (s.phase != Phase::Idle ? s.frameShift : 0);
+    }
     bool hasPos(CCPoint const& p) { return p.x > kNoPos / 2; }
 
     // frame offset used for the current control run: the one that worked last first, then 0 / +1 / -1
@@ -308,9 +325,11 @@ namespace {
             auto& r = s.results[i];
             // 25+ frame windows (free inputs) get no ring, no sound and no entry
             if (r.counted && shownWindow(r.window()))
-                out.push_back({r.frame, r.window(), false, i < s.clickPos.size() ? s.clickPos[i] : CCPoint(kNoPos, kNoPos)});
+                out.push_back({r.frame, r.window(), false, i < s.clickPos.size() ? s.clickPos[i] : CCPoint(kNoPos, kNoPos),
+                               r.exactWindow()});
             if (r.relCounted && r.relFrame >= 0 && shownWindow(r.relWindow()))
-                out.push_back({r.relFrame, r.relWindow(), true, i < s.relPos.size() ? s.relPos[i] : CCPoint(kNoPos, kNoPos)});
+                out.push_back({r.relFrame, r.relWindow(), true, i < s.relPos.size() ? s.relPos[i] : CCPoint(kNoPos, kNoPos),
+                               r.exactRelWindow()});
         }
         return out;
     }
@@ -397,6 +416,12 @@ namespace {
         // 10: frames in this file are real physics ticks (files without this line used GD's progress counter,
         //     2 per tick, and are converted when loaded)
         o << "ticks\n";
+        // 11: decimal edges per click "earlyFrac,lateFrac,relEarlyFrac,relLateFrac;" (-1 = not measured)
+        for (auto& x : s.results) {
+            std::snprintf(fb, sizeof fb, "%.4g,%.4g,%.4g,%.4g;", x.earlyFrac, x.lateFrac, x.relEarlyFrac, x.relLateFrac);
+            o << fb;
+        }
+        o << '\n';
         return o.str();
     }
 
@@ -423,7 +448,7 @@ namespace {
             else if (ch != '\r') cur += ch;
         }
         if (!cur.empty()) lines.push_back(cur);
-        while (lines.size() < 10) lines.emplace_back();
+        while (lines.size() < 11) lines.emplace_back();
         // older files count frames with GD's progress counter (2 per tick): halve them. Their window results
         // were measured in half ticks and are wrong, so they are dropped - count the replay again.
         bool oldUnits = lines[9] != "ticks";
@@ -515,6 +540,22 @@ namespace {
                     in.y = y;
                     in.yv = yv;
                     in.rot = rot;
+                }
+                ++idx;
+                pos = end + 1;
+            }
+        }
+        // decimal edges (line 11)
+        if (!oldUnits) {
+            size_t idx = 0, pos = 0;
+            auto& str = lines[10];
+            while (pos < str.size() && idx < s.results.size()) {
+                auto end = str.find(';', pos);
+                if (end == std::string::npos) break;
+                float a, b, c, d;
+                if (std::sscanf(str.substr(pos, end - pos).c_str(), "%f,%f,%f,%f", &a, &b, &c, &d) == 4) {
+                    auto& r = s.results[idx];
+                    r.earlyFrac = a; r.lateFrac = b; r.relEarlyFrac = c; r.relLateFrac = d;
                 }
                 ++idx;
                 pos = end + 1;
@@ -637,9 +678,13 @@ namespace {
     }
 
     // ---------- trial construction ----------
+    bool makeRefineTrial(int click, int side);
+
     // click = -1 builds the untouched macro (baseline). Returns false if the shift is impossible
     // (it would reorder inputs, or the release would come before its press / after the next click).
     bool makeTrial(int click, int off, int side) {
+        s.refining = false;
+        if (click >= 0 && isRefine(side)) return makeRefineTrial(click, side);
         s.trial = s.macro;
         if (click < 0) {
             s.checkFrame = (s.macro.empty() ? 0 : s.macro.back().frame) + kSurvive + 10;
@@ -681,39 +726,131 @@ namespace {
         return true;
     }
 
+    // Decimal trial: every frame of the replay is multiplied by kSub (the game then steps kSub times per frame),
+    // and the input is moved past its whole-frame edge by refMid / kSub of a frame.
+    bool makeRefineTrial(int click, int side) {
+        auto& c = s.clicks[click];
+        auto& r = s.results[click];
+        s.trial = s.macro;
+        for (auto& in : s.trial) in.frame *= kSub;
+        bool relOnly = side == RefRelEarly || side == RefRelLate;
+        bool early = side == RefDownEarly || side == RefRelEarly;
+        int edge = side == RefDownEarly ? r.early : side == RefDownLate ? r.late
+                 : side == RefRelEarly ? r.relEarly : r.relLate;
+        int sh = (early ? -1 : 1) * (edge * kSub + s.refMid);
+        int next = c.nextPress * kSub;
+        if (relOnly) {
+            if (c.rel < 0) return false;
+            s.trial[c.rel].frame += sh;
+            if (s.trial[c.rel].frame <= s.trial[c.down].frame || s.trial[c.rel].frame >= next) return false;
+        } else {
+            s.trial[c.down].frame += sh;
+            if (c.rel >= 0) s.trial[c.rel].frame += sh;
+            if (s.trial[c.down].frame >= next) return false;
+            if (s.trial[c.down].frame < s.cpFrame[click] * kSub + 1) return false;   // before the respawn point
+        }
+        for (size_t i = 1; i < s.trial.size(); ++i) {
+            if (s.trial[i].frame < s.trial[i - 1].frame) return false;
+        }
+        s.checkFrame = c.checkFrame * kSub;
+        s.fixUntil = 0;
+        s.refining = true;
+        return true;
+    }
+
+    float& fracOf(Result& r, int side) {
+        return side == RefDownEarly ? r.earlyFrac : side == RefDownLate ? r.lateFrac
+             : side == RefRelEarly ? r.relEarlyFrac : r.relLateFrac;
+    }
+
     void advanceClick() {
         ++s.k;
         s.dir = Control;
         s.off = 0;
         s.calibIdx = 0;
+        s.sideDied = false;
         s.lines.clear();
         ++s.trialSerial;
     }
 
+    void finishPress() {
+        auto& r = s.results[s.k];
+        r.counted = true;          // the click window is final: it appears on screen now
+        ++s.version;
+        float ex = r.exactWindow();
+        log::info("[counter] click {} (frame {}): window {}f (-{} / +{}){}", s.k + 1, r.frame, r.window(),
+                  r.early, r.late, ex >= 0 ? fmt::format("  decimal {:.3f}", ex) : std::string());
+        if (s.clicks[s.k].rel >= 0 && s.k < static_cast<int>(s.relMatters.size()) && s.relMatters[s.k]) {
+            s.dir = RelEarly;
+            s.off = -1;
+            s.sideDied = false;
+        } else {
+            advanceClick();
+        }
+    }
+
+    void finishRelease() {
+        auto& r = s.results[s.k];
+        r.relCounted = true;       // the release window is final
+        ++s.version;
+        float ex = r.exactRelWindow();
+        log::info("[counter] click {} release: window {}f (-{} / +{}){}", s.k + 1, r.relWindow(), r.relEarly,
+                  r.relLate, ex >= 0 ? fmt::format("  decimal {:.3f}", ex) : std::string());
+        advanceClick();
+    }
+
+    // The whole-frame search of a side just ended: measure its edge with decimals if it is a real edge (the
+    // next frame died) and the click is counted from an exact checkpoint. Returns false if not measured.
+    bool startRefine(int refSide) {
+        auto& r = s.results[s.k];
+        bool exactCp = s.k < static_cast<int>(s.cpOk.size()) && s.cpOk[s.k] == 1;
+        if (!Cfg::get().preciseCount || !exactCp) return false;
+        if (!s.sideDied) {
+            fracOf(r, refSide) = 0.f;      // edge set by another input / the search limit: no decimals past it
+            return false;
+        }
+        s.dir = refSide;
+        s.refLo = 0;
+        s.refHi = kSub;
+        s.refMid = kSub / 2;
+        s.sideDied = false;
+        return true;
+    }
+
     // move on to the next side of the current click, or to the next click
     void nextSide() {
-        auto& r = s.results[s.k];
         switch (s.dir) {
-            case DownEarly: s.dir = DownLate; s.off = 1; break;
+            case DownEarly:
+                if (startRefine(RefDownEarly)) break;
+                [[fallthrough]];
+            case RefDownEarly: s.dir = DownLate; s.off = 1; s.sideDied = false; break;
             case DownLate:
-                r.counted = true;          // the click window is final: it appears on screen now
-                ++s.version;
-                log::info("[counter] click {} (frame {}): window {}f (-{} / +{})", s.k + 1, r.frame, r.window(),
-                          r.early, r.late);
-                if (s.clicks[s.k].rel >= 0 && s.k < static_cast<int>(s.relMatters.size()) && s.relMatters[s.k]) {
-                    s.dir = RelEarly;
-                    s.off = -1;
-                } else {
-                    advanceClick();
-                }
-                break;
-            case RelEarly: s.dir = RelLate; s.off = 1; break;
-            default:
-                r.relCounted = true;       // the release window is final
-                ++s.version;
-                advanceClick();
-                break;
+                if (startRefine(RefDownLate)) break;
+                [[fallthrough]];
+            case RefDownLate: finishPress(); break;
+            case RelEarly:
+                if (startRefine(RefRelEarly)) break;
+                [[fallthrough]];
+            case RefRelEarly: s.dir = RelLate; s.off = 1; s.sideDied = false; break;
+            case RelLate:
+                if (startRefine(RefRelLate)) break;
+                [[fallthrough]];
+            default: finishRelease(); break;
         }
+    }
+
+    // one decimal trial finished (or was impossible = counts as died): narrow the search, or store the edge
+    void refineResult(bool ok) {
+        if (ok) s.refLo = s.refMid;
+        else s.refHi = s.refMid;
+        if (s.refHi - s.refLo > 1) {
+            s.refMid = (s.refLo + s.refHi) / 2;
+            return;
+        }
+        // the edge lies between refLo and refHi: take the middle (1/16 frame from either)
+        float frac = (s.refLo + s.refHi) * 0.5f / kSub;
+        fracOf(s.results[s.k], s.dir) = frac;
+        nextSide();
     }
 
     void stop(std::string const& why) {
@@ -723,6 +860,8 @@ namespace {
         s.phase = Phase::Idle;       // the counting speed ends with the phase (see speedFactor)
         s.needReset = false;
         s.fixUntil = 0;
+        s.refining = false;
+        g_lastProg = -1;
         // The last trial left the player somewhere in the level (often past the end, where GD never
         // completes again because the counter swallowed it). Restart so the level can be played normally.
         s.restartAfter = true;
@@ -758,6 +897,8 @@ namespace {
     void scheduleNext() {
         while (s.k < s.limit) {
             if (makeTrial(s.k, s.off, s.dir)) { s.needReset = true; return; }
+            // a decimal step that would cross another input: the edge is before it
+            if (isRefine(s.dir)) { refineResult(false); continue; }
             // impossible shift (would cross another input) counts as the end of that side
             if (s.dir != Control && s.k < static_cast<int>(s.notes.size())) {
                 s.notes[s.k] += std::string(s.notes[s.k].empty() ? "" : ", ") + (s.dir <= DownLate ? "" : "rel") +
@@ -814,6 +955,7 @@ namespace {
                 }
                 s.dir = DownEarly;
                 s.off = -1;
+                s.sideDied = false;
             } else if (st == -1 && s.calibIdx + 1 < 3) {
                 ++s.calibIdx;                // try the checkpoint again with another frame offset
             } else if (st == -1) {
@@ -834,6 +976,17 @@ namespace {
             log::info("[counter] click {} control run ({}): {}", kk + 1,
                       st == 1 ? "checkpoint" : st == 2 ? "restart" : st == 0 ? "checkpoint failed -> restart"
                       : st == 3 ? "not reproducible" : "checkpoint, next offset", s.lastTrial);
+        } else if (isRefine(s.dir)) {
+            // decimal step: 1/kSub frames past the whole-frame edge
+            bool early = s.dir == RefDownEarly || s.dir == RefRelEarly;
+            s.lastTrial = std::string(s.dir <= RefDownLate ? "click " : "release ") + "edge " + (early ? "-" : "+") +
+                          fmt::format("{:.3f}", s.refMid / static_cast<float>(kSub)) + (ok ? " ok" : " died");
+            if (!s.trialPath.empty()) {
+                s.lines.push_back({s.trialPath, ok});
+                if (s.lines.size() > kMaxLines) s.lines.erase(s.lines.begin());
+                ++s.trialSerial;
+            }
+            refineResult(ok);
         } else {
             s.lastTrial = std::string(s.dir <= DownLate ? "click " : "release ") + (s.off > 0 ? "+" : "") +
                           std::to_string(s.off) + (ok ? " ok" : " died f" + std::to_string(s.lastDeathFrame) +
@@ -874,6 +1027,7 @@ namespace {
                     if (std::abs(s.off) > kMaxSide) nextSide();
                 }
             } else {
+                s.sideDied = true;           // a real edge: it can be measured with decimals
                 nextSide();
             }
         }
@@ -957,7 +1111,7 @@ void onStoreCheckpoint(PlayLayer* pl, CheckpointObject* cp) {
 void onLoadCheckpoint(PlayLayer*, CheckpointObject* cp) { s.practiceCp = active() ? nullptr : cp; }
 
 void beforeStep(GJBaseGameLayer* l) {
-    learnStep(l);
+    if (!s.refining) learnStep(l);   // decimal trials take smaller steps: they must not change the tick size
     int f = frameOf(l);
     s.stepFrame = f;
     s.inStep = true;
@@ -1001,8 +1155,8 @@ void beforeStep(GJBaseGameLayer* l) {
             }
             ++s.nextCp;
         }
-    } else if (s.phase == Phase::Trial && f % 2 == 0 && l->m_player1) {
-        s.trialPath.push_back(l->m_player1->getPosition());
+    } else if (s.phase == Phase::Trial && f % (s.refining ? 2 * kSub : 2) == 0 && l->m_player1) {
+        s.trialPath.push_back(l->m_player1->getPosition());     // (decimal trials: same density as normal)
     }
     // survived until the check frame: success, whatever happens later in the same burst of steps
     if (active() && s.checkFrame > 0 && f >= s.checkFrame && !s.trialDead) s.reached = true;
@@ -1085,6 +1239,13 @@ bool onEndAnimation() {
 bool holdAttempts() { return active() || s.ownReset || playing(); }
 bool restartPending() { return s.restartAfter; }
 
+// Decimal trials: the counting burst runs the game one small step (1 / (TPS * kSub) s) at a time
+float refineDt() {
+    if (!active() || !s.refining || s.needReset) return 0.f;
+    return 1.f / (Cfg::get().currentTps() * kSub);
+}
+void refineStepped() { if (s.refining) ++s.refStep; }
+
 // the current physics tick (GD's progress counter / its step), for other tools that count in ticks
 int tickOf(GJBaseGameLayer* l) { return l ? rawFrame(l) : 0; }
 
@@ -1104,6 +1265,11 @@ void onReset(PlayLayer* pl) {
         // after a checkpoint respawn the game's frame counter may not continue where the checkpoint was
         // taken: line our frames up with the checkpoint (plus the calibration offset of the control run)
         s.frameShift = s.pendingCp >= 0 ? s.pendingCp - rawFrame(pl) + calibShift() : 0;
+        // decimal trial: the first step after the respawn is sub-frame (checkpoint frame + calibration) * kSub
+        if (s.refining) {
+            s.refBase = (s.pendingCp >= 0 ? s.pendingCp + calibShift() : 0) * kSub;
+            s.refStep = 0;
+        }
         s.reached = false;
         // put back everything the game's checkpoint forgot
         int i = s.pendingIdx;
@@ -1328,6 +1494,7 @@ std::string countingText() {
     if (s.k < static_cast<int>(s.cpOk.size())) {
         int st = s.cpOk[s.k];
         how = st == 1 ? "checkpoint" : st == -1 ? "checking" : "restart";
+        if (s.refining) how += ", decimals";
     }
     return "Counting.. " + std::to_string(s.k) + "/" + std::to_string(n) + "  (" + how + ")\nETA " + e +
            "\n" + s.lastTrial;
@@ -1383,12 +1550,16 @@ std::string infoText() {
         std::string note = i < s.notes.size() ? s.notes[i] : "";
         if (!r.counted && note.empty()) continue;
         o << "#" << (i + 1) << "  frame " << r.frame;
+        auto dec = [](float v) { return v >= 0 ? fmt::format(" = {:.3f}f", v) : std::string(); };
         if (r.counted) {
-            if (shownWindow(r.window())) o << "  click " << r.window() << "f (-" << r.early << " / +" << r.late << ")";
+            if (shownWindow(r.window()))
+                o << "  click " << r.window() << "f (-" << r.early << " / +" << r.late << ")" << dec(r.exactWindow());
             else o << "  click 25f+ (free)";
         }
         if (r.relCounted) {
-            if (shownWindow(r.relWindow())) o << "  release " << r.relWindow() << "f (-" << r.relEarly << " / +" << r.relLate << ")";
+            if (shownWindow(r.relWindow()))
+                o << "  release " << r.relWindow() << "f (-" << r.relEarly << " / +" << r.relLate << ")"
+                  << dec(r.exactRelWindow());
             else o << "  release 25f+ (free)";
         }
         if (!note.empty()) o << "  [" << note << "]";

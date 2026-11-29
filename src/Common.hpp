@@ -91,6 +91,14 @@ namespace counter {
         bool relCounted = false;
         int window() const { return early + late + 1; }
         int relWindow() const { return relEarly + relLate + 1; }
+        // Sub-frame precision (Decimal windows): how far past each whole-frame edge the input can still go,
+        // measured with 8 physics steps per frame (like inputs between frames / CBF). -1 = not measured.
+        float earlyFrac = -1.f, lateFrac = -1.f, relEarlyFrac = -1.f, relLateFrac = -1.f;
+        // the window as a length in frames with decimals (e.g. 3.375), -1 if not measured
+        float exactWindow() const { return earlyFrac < 0 || lateFrac < 0 ? -1.f : early + late + earlyFrac + lateFrac; }
+        float exactRelWindow() const {
+            return relEarlyFrac < 0 || relLateFrac < 0 ? -1.f : relEarly + relLate + relEarlyFrac + relLateFrac;
+        }
     };
     // Windows up to 24 frames are measured exactly and shown. 25 or more is a free input: like the reference it
     // gets no ring, no sound, no list entry (counting stops searching once a window reaches 25).
@@ -101,6 +109,7 @@ namespace counter {
         int window;
         bool release;
         cocos2d::CCPoint pos;    // where it happened in the level
+        float exact = -1.f;      // window length with decimals (Decimal windows), -1 = whole frames only
     };
     struct TrialLine {
         std::vector<cocos2d::CCPoint> pts;   // path of one counting trial
@@ -163,6 +172,8 @@ namespace counter {
     bool onEndAnimation();       // end animation / end screen while counting: blocked (true), counts as survived
     bool holdAttempts();         // counting, its restart or the bot: the attempt counter must not go up
     bool restartPending();       // the counter restarts the level on the next frame
+    float refineDt();            // > 0: the running trial measures decimals - step the game by this dt (one step)
+    void refineStepped();        // one such step was run
     int tickOf(GJBaseGameLayer* l);   // current physics tick (GD's progress counter goes up 2 per tick)
     void openSoundsFolder();     // your own window sounds: 1.wav .. 9.wav, one per group (.ogg / .mp3 work too)
     void playCue(int window);    // the sound of one window group (0-1, 2, 3, 4, 5-6, 7-8, 9-12, 13-16, 17+)

@@ -8,7 +8,7 @@
     X(pathfinder, false) \
     X(layoutMode, false) X(practiceSync, false) \
     X(counterHud, true) X(counterSfx, true) X(ignoreInputs, true) X(counterOverlay, true) X(saveOnFinish, true) X(counterList, false) \
-    X(autoclicker, false)
+    X(autoclicker, false) X(preciseCount, true)
 #define KT_FLOATS(X) \
     X(speed, 1.f) X(tps, 240.f) X(hitFill, 0.18f) X(hitBorder, 1.5f) X(trailAlpha, 1.f) X(cps, 10.f) \
     X(btnScale, 0.55f) X(btnX, 0.92f) X(btnY, 0.55f)

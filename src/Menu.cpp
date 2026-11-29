@@ -473,9 +473,11 @@ namespace {
             addButton("Change", cw - 26.f, m_y, menu_selector(ToolkitMenu::onChange), "GJ_button_04.png", 56);
             m_y -= 32.f;
 
-            m_step = 24.f;
+            m_step = 20.f;               // three switches in the space of two (the tab does not scroll)
             addToggle("Show Rings (circles with the window)", Cfg::get().counterOverlay);
             addToggle("Show Results List", Cfg::get().counterList);
+            // 1/8-frame precision (like inputs between frames): about 3x slower counting
+            addToggle("Decimal Windows (1/8 frame, slower)", Cfg::get().preciseCount);
 
             // window colors: 0-1 2 3 4 5-6 7-8 9-12 13-16 17+ frames - tap a color to change it
             text("Colors", 0.f, m_y, 0.3f, kText, m_content);

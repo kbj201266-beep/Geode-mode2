@@ -335,7 +335,14 @@ class $modify(KtBaseLayer, GJBaseGameLayer) {
                 kt::counter::update(pl);                     // finish the run / respawn for the next one
                 if (!kt::counter::isCounting()) break;
                 if (kt::counter::pendingReset()) continue;
-                GJBaseGameLayer::update(dt);
+                // decimal windows: this run steps 8 times per frame, one small step per call, counted by the
+                // counter itself (so the inputs land between two normal frames)
+                if (float sub = kt::counter::refineDt(); sub > 0.f) {
+                    GJBaseGameLayer::update(sub);
+                    kt::counter::refineStepped();
+                } else {
+                    GJBaseGameLayer::update(dt);
+                }
                 if (std::chrono::steady_clock::now() - t0 > std::chrono::milliseconds(14)) break;
             }
         }

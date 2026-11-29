@@ -231,11 +231,19 @@ namespace {
         g_lastShown = idx;
         g_lastVersion = counter::version();
         auto& c = all[idx];
-        char buf[96];
+        char buf[128];
         float tps = Cfg::get().currentTps();
-        int hz = static_cast<int>(std::ceil(tps / std::max(1, c.window) - 0.001f));
-        std::snprintf(buf, sizeof buf, "%s%df  (%.2fms)\npassable at %dHz+", c.release ? "release " : "", c.window,
-                      c.window * tickMs(), hz);
+        if (c.exact > 0.001f) {
+            // Decimal windows (like the reference): whole frames, the exact length, in ms, and the click rate
+            // (Hz) that is sure to land one input inside it
+            int hz = static_cast<int>(std::ceil(tps / c.exact - 0.001f));
+            std::snprintf(buf, sizeof buf, "%s%df  (%.3f)\n%.3f ms\n%d Hz", c.release ? "release " : "", c.window,
+                          c.exact, c.exact * tickMs(), hz);
+        } else {
+            int hz = static_cast<int>(std::ceil(tps / std::max(1, c.window) - 0.001f));
+            std::snprintf(buf, sizeof buf, "%s%df  (%.2fms)\npassable at %dHz+", c.release ? "release " : "",
+                          c.window, c.window * tickMs(), hz);
+        }
         g_last->setString(buf);
         g_last->setColor(colorFor(c.window));
     }

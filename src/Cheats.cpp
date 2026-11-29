@@ -44,6 +44,42 @@ void reset() {
 }
 }
 
+// Autoclicker: while a level is being played it presses and releases by itself, CPS times per second (each
+// click is held for half of its period). It works on physics ticks, so it is exact and the same at any FPS or
+// speedhack. Off while paused, while dead, while the window counter runs and while the bot plays.
+namespace kt::autoclick {
+namespace {
+    bool g_down = false;
+}
+void reset() { g_down = false; }
+
+void onStep(GJBaseGameLayer* l) {
+    auto& c = Cfg::get();
+    auto pl = PlayLayer::get();
+    bool run = c.autoclicker && pl && static_cast<GJBaseGameLayer*>(pl) == l && !pl->m_isPaused &&
+               !pl->m_hasCompletedLevel && pl->m_player1 && !pl->m_player1->m_isDead && !counter::isCounting() &&
+               !counter::botPlaying();
+    bool dual = pl && pl->m_gameState.m_isDualMode;
+    if (!run) {
+        if (g_down && l) {                       // switched off while holding: let go
+            g_down = false;
+            l->handleButton(false, 1, true);
+            if (dual) l->handleButton(false, 1, false);
+        }
+        return;
+    }
+    float tps = c.currentTps();
+    float cps = std::clamp(c.cps, 1.f, tps / 2.f);
+    int period = std::max(2, static_cast<int>(std::lround(tps / cps)));
+    int frame = static_cast<int>(pl->m_gameState.m_currentProgress);
+    bool want = (frame % period) < period / 2;
+    if (want == g_down) return;
+    g_down = want;
+    l->handleButton(want, 1, true);
+    if (dual) l->handleButton(want, 1, false);
+}
+}
+
 // Safe mode: as soon as any tool is used during an attempt, that attempt becomes a "test" run (like a start
 // position): no new best, no completion, nothing submitted. Before, only noclip / speedhack / TPS were checked
 // and only when the level was completed - a new best on death was still saved.
@@ -56,7 +92,7 @@ namespace {
     bool toolsOn() {
         auto& c = Cfg::get();
         return c.noclip || (c.speedhack && c.speed != 1.f) || (c.tpsBypass && c.tps != 240.f) || c.hitboxes ||
-               c.playerHitbox || c.hitboxTrail || c.hitborders || c.pathfinder || c.layoutMode ||
+               c.playerHitbox || c.hitboxTrail || c.hitborders || c.pathfinder || c.layoutMode || c.autoclicker ||
                counter::botPlaying() || counter::isCounting();
     }
 }

@@ -81,14 +81,15 @@ namespace {
 
         void ccTouchCancelled(CCTouch*, CCEvent*) override { m_down = false; }
 
-        // Hidden while a level is being played (normal or practice) and while the menu is open.
-        // In a level it shows up again when you pause and on the level-complete screen.
+        // Hidden while you play a level (normal or practice) and while the menu is open. Shown when you pause,
+        // on the level-complete screen - and while the window counter runs (you are not playing then), so
+        // Stop can always be reached.
         void tick(float) {
             bool hide = isOpen();
             if (auto pl = PlayLayer::get()) {
                 bool finished = pl->m_hasCompletedLevel || pl->m_levelEndAnimationStarted;
-                bool playing = !pl->m_isPaused && !finished;
-                hide = hide || playing || counter::isCounting();
+                bool playing = !pl->m_isPaused && !finished && !counter::isCounting();
+                hide = hide || playing;
             }
             if (hide && m_down) m_down = false;
             this->setVisible(!hide);

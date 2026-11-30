@@ -335,7 +335,17 @@ class $modify(KtBaseLayer, GJBaseGameLayer) {
     // GD rounds the time of every update to whole ticks (and keeps the rest for later). The counter's decimal
     // runs need steps of an exact length, so while they run this returns exactly the asked time.
     double getModifiedDelta(float dt) {
-        if (g_forcedDelta > 0.0) return g_forcedDelta * (g_deltaScale > 0.0 ? g_deltaScale : 1.0);
+        if (g_forcedDelta > 0.0) {
+            // The game's own function must still run: it also sets up how many steps update() runs (before,
+            // only the time was returned, the step count stayed 0 and no step ran). It runs on the asked time
+            // with the carried-over remainder cleared (so it plans exactly round(asked / tick) steps, here 1 for
+            // a split step), then the remainder is put back and the EXACT asked time is returned as the length.
+            double saved = m_extraDelta;
+            m_extraDelta = 0.0;
+            (void)GJBaseGameLayer::getModifiedDelta(static_cast<float>(g_forcedDelta));
+            m_extraDelta = saved;
+            return g_forcedDelta * (g_deltaScale > 0.0 ? g_deltaScale : 1.0);
+        }
         double r = GJBaseGameLayer::getModifiedDelta(dt);
         // learn what the game returns per second of real time (normal play, not while forcing)
         if (dt > 0.0005f && dt < 0.25f && r > 0.0) {

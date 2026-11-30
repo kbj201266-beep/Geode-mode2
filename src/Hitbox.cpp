@@ -58,6 +58,17 @@ namespace {
         }
     }
 
+    // In the editor (like the reference picture) triggers, start positions and other special objects get a green
+    // box too. In a level they are invisible, so there they stay without one.
+    Kind editorKind(GameObject* o) {
+        auto k = kindOf(o);
+        if (k != Kind::Skip) return k;
+        auto t = o->m_objectType;
+        if (o->m_isTrigger || o->m_objectID == 31 || t == GameObjectType::Modifier || t == GameObjectType::Special)
+            return Kind::Special;
+        return Kind::Skip;
+    }
+
     // the player's real boxes: the outer one follows the vehicle size (mini), the inner one is 30%
     CCRect playerOuter(PlayerObject* p) { return p->getObjectRect(p->m_vehicleSize, p->m_vehicleSize); }
     CCRect playerInner(PlayerObject* p) { return p->getObjectRect(0.3f, 0.3f); }
@@ -143,7 +154,7 @@ namespace {
             auto parent = pl->m_objectLayer;
             g_node = static_cast<CCDrawNode*>(parent->getChildByID(kNodeId));
             if (!g_node) {
-                g_node = CCDrawNode::create();
+                g_node = kt::newDrawNode();
                 g_node->setID(kNodeId);
                 parent->addChild(g_node, 9999);
             }
@@ -203,8 +214,11 @@ namespace {
 
     // saw blades and other round hazards: the game tests a circle, not a box
     bool isCircle(GameObject* o) {
+        // only round hazards (saws): orbs, pads and portals get a box (like the reference picture)
+        auto t = o->m_objectType;
+        if (t != GameObjectType::Hazard && t != GameObjectType::AnimatedHazard) return false;
         float r = o->m_objectRadius;
-        return std::isfinite(r) && r > 0.f && r < 2000.f && o->m_objectType != GameObjectType::Slope;
+        return std::isfinite(r) && r > 0.f && r < 2000.f;
     }
 
     bool needsPolygon(GameObject* o) {
@@ -521,9 +535,9 @@ namespace {
     const ccColor3B kPlayerRotCol{170, 0, 0};    // the player's rotated box
     ccColor4F c4f(ccColor3B c, float a) { return {c.r / 255.f, c.g / 255.f, c.b / 255.f, a}; }
 
-    void drawObject(CCDrawNode* n, GameObject* o, float alpha) {
+    void drawObject(CCDrawNode* n, GameObject* o, float alpha, Kind kind) {
         ccColor3B col;
-        switch (kindOf(o)) {
+        switch (kind) {
             case Kind::Hazard: col = kHazardCol; break;
             case Kind::Solid: col = kSolidCol; break;
             case Kind::Passable: col = kPassCol; break;
@@ -703,7 +717,7 @@ static void drawAll(PlayLayer* pl, CCDrawNode* node, Cfg const& c) {
     if (c.hitboxes) {
         float x0, x1;
         viewRange(pl, x0, x1);
-        forNear(x0, x1, [&](GameObject* obj) { drawObject(node, obj, 1.f); });
+        forNear(x0, x1, [&](GameObject* obj) { drawObject(node, obj, 1.f, kindOf(obj)); });
     }
     // the player hitbox works on its own (no need to turn on "Show hitboxes")
     if (c.playerHitbox || c.hitboxes) {
@@ -720,13 +734,13 @@ void updateEditor(LevelEditorLayer* ed) {
     if (!ed || !ed->m_objectLayer) return;
     auto node = static_cast<CCDrawNode*>(ed->m_objectLayer->getChildByID(kNodeId));
     bool playing = ed->m_playbackMode != PlaybackMode::Not;
-    bool any = c.hitboxes || (playing && (c.playerHitbox || c.hitboxTrail));
+    bool any = c.hitboxes || c.playerHitbox || (playing && c.hitboxTrail);
     if (!any) {
         if (node) node->clear();
         return;
     }
     if (!node) {
-        node = CCDrawNode::create();
+        node = kt::newDrawNode();
         node->setID(kNodeId);
         ed->m_objectLayer->addChild(node, 9999);
     }
@@ -741,14 +755,17 @@ void updateEditor(LevelEditorLayer* ed) {
             float x0, x1, y0, y1;
             viewRange(ed, x0, x1, &y0, &y1);
             for (auto obj : CCArrayExt<GameObject*>(ed->m_objects)) {
-                if (!obj || kindOf(obj) == Kind::Skip || obj->m_isNoTouch) continue;
+                if (!obj || obj->m_isNoTouch) continue;
+                auto kind = editorKind(obj);
+                if (kind == Kind::Skip) continue;
                 auto r = objRect(obj);
                 if (!validRect(r)) continue;
                 if (r.getMaxX() < x0 || r.getMinX() > x1 || r.getMaxY() < y0 || r.getMinY() > y1) continue;
-                drawObject(node, obj, 1.f);
+                drawObject(node, obj, 1.f, kind);
             }
         }
-        if (playing && (c.playerHitbox || c.hitboxes)) {
+        // the player box also while building (at the editor's start position), like the reference picture
+        if (c.playerHitbox || c.hitboxes) {
             drawPlayer(node, ed->m_player1, 1.f);
             if (ed->m_gameState.m_isDualMode) drawPlayer(node, ed->m_player2, 1.f);
         }

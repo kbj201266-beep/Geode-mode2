@@ -17,7 +17,8 @@
 // New key names (win1..win9), so the old 10-color settings do not mix into the new groups.
 #define KT_INTS(X) X(trailLen, 90) X(pathLen, 90) X(trailTicks, 480) \
     X(win1, 0xFF4D4D) X(win2, 0xFFA040) X(win3, 0xFFF05A) X(win4, 0xFFFFFF) X(win5, 0x7CF08C) \
-    X(win6, 0x82C3FF) X(win7, 0x7C7CFF) X(win8, 0xB482FF) X(win9, 0xF57CF5)
+    X(win6, 0x82C3FF) X(win7, 0x7C7CFF) X(win8, 0xB482FF) X(win9, 0xF57CF5) \
+    X(win0, 0xFA4BA0)
 
 struct Cfg {
 #define X(n, d) bool n = d;
@@ -52,9 +53,12 @@ struct Cfg {
         static char const* names[kWindowGroups] = {"0-1", "2", "3", "4", "5-6", "7-8", "9-12", "13-16", "17+"};
         return names[group < 0 ? 0 : group >= kWindowGroups ? kWindowGroups - 1 : group];
     }
-    // the 9 group colors as an array: index 0 = 0-1 frames ... 8 = 17+ frames
+    // windows of 0.7 frames or less (measured with decimals) get their own color: pink and red mixed
+    static constexpr float kTinyWindow = 0.7f;
+    static constexpr int kTinyIndex = kWindowGroups;      // its index in windowColor()
+    // the 9 group colors as an array: index 0 = 0-1 frames ... 8 = 17+ frames, 9 = 0.7 or less
     int* windowColor(int group) {
-        int* c[kWindowGroups] = {&win1, &win2, &win3, &win4, &win5, &win6, &win7, &win8, &win9};
-        return c[group < 0 ? 0 : group >= kWindowGroups ? kWindowGroups - 1 : group];
+        int* c[kWindowGroups + 1] = {&win1, &win2, &win3, &win4, &win5, &win6, &win7, &win8, &win9, &win0};
+        return c[group < 0 ? 0 : group > kWindowGroups ? kWindowGroups : group];
     }
 };

@@ -223,7 +223,7 @@ void update(PlayLayer* pl) {
         g_fake->setVisible(false);
     }
     if (!g_node) {
-        g_node = CCDrawNode::create();
+        g_node = kt::newDrawNode();
         pl->m_objectLayer->addChild(g_node, 9998);
     }
     if (!g_node->isVisible()) g_node->setVisible(true);

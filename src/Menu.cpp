@@ -484,7 +484,8 @@ namespace {
 
             // window colors: 0-1 2 3 4 5-6 7-8 9-12 13-16 17+ frames - tap a color to change it
             text("Colors", 0.f, m_y, 0.3f, kText, m_content);
-            constexpr int groups = Cfg::kWindowGroups;
+            // the last button is the color of windows of 0.7 frames or less (decimal windows)
+            constexpr int groups = Cfg::kWindowGroups + 1;
             float x0 = 62.f, gap = (cw - x0 + 6.f) / groups;
             for (int b = 0; b < groups; ++b) {
                 auto spr = CCSprite::create("square02b_001.png");
@@ -498,7 +499,7 @@ namespace {
                 btn->setPosition({x0 + gap * b, m_y});
                 m_contentMenu->addChild(btn);
                 m_swatches.push_back(spr);
-                auto l = CCLabelBMFont::create(Cfg::windowGroupName(b), "bigFont.fnt");
+                auto l = CCLabelBMFont::create(b == Cfg::kTinyIndex ? "0.7-" : Cfg::windowGroupName(b), "bigFont.fnt");
                 l->setScale(0.17f);
                 l->setColor({20, 20, 20});
                 l->setPosition({x0 + gap * b, m_y});
@@ -520,7 +521,7 @@ namespace {
         void onSwatch(CCObject* s) {
             static constexpr int kPalette[] = {0xFF4D4D, 0xFFA040, 0xFFF05A, 0xFFFFFF, 0x7CF08C, 0x3CC864,
                                                0x5ADCAA, 0x82C3FF, 0x3C8CFF, 0x7C7CFF, 0xB482FF, 0xF57CF5,
-                                               0xFF3CA0, 0xA0A0A0};
+                                               0xFF3CA0, 0xFA4BA0, 0xA0A0A0};
             constexpr int n = sizeof(kPalette) / sizeof(kPalette[0]);
             int b = static_cast<CCNode*>(s)->getTag();
             int* col = Cfg::get().windowColor(b);

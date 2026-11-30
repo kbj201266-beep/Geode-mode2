@@ -7,6 +7,14 @@
 // Public surface of every feature module. Hooks live in Hooks.cpp and only call these.
 namespace kt {
 
+// Every draw node of the mod. CCDrawNode normally blends as if colors were premultiplied by their alpha; ours are
+// not, so a see-through fill (alpha 0) was ADDED to the screen and every box / line glowed. Normal alpha blending.
+inline cocos2d::CCDrawNode* newDrawNode() {
+    auto n = cocos2d::CCDrawNode::create();
+    if (n) n->setBlendFunc({GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA});
+    return n;
+}
+
 namespace hitbox {
     void enter();              // new level: forget cached objects and nodes
     void update(PlayLayer*);   // draws hitboxes / borders / trail each frame

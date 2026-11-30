@@ -1414,6 +1414,12 @@ void splitDone(GJBaseGameLayer* l, StepPlan const& p, int stepsA, int stepsB, fl
         s.splitBroken = true;
         return;
     }
+    static bool s_okLogged = false;
+    if (!s_okLogged) {
+        s_okLogged = true;
+        log::info("[counter] decimal step works: split {:.3f} + {:.3f} ticks, steps {} / {}, moved {:.3f} (one tick {:.3f})",
+                  p.a, p.b, stepsA, stepsB, xA1 - xA0, p.tickDx);
+    }
     // the split covered 2 ticks of time: if the game ran another number of steps, shift the frame numbers back
     int ran = rawFrame(l) + s.frameShift - p.frame;
     s.frameShift += 2 - ran;

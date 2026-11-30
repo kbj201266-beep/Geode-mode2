@@ -36,11 +36,24 @@ namespace {
         return {static_cast<GLubyte>((v >> 16) & 0xFF), static_cast<GLubyte>((v >> 8) & 0xFF),
                 static_cast<GLubyte>(v & 0xFF)};
     }
-    ccColor3B colorFor(int w) { return bucketColor(bucketOf(w)); }
+    // a window measured with decimals that is 0.7 frames or less: its own color (pink and red mixed)
+    bool tiny(float exact) { return exact > 0.f && exact <= Cfg::kTinyWindow + 1e-4f; }
+    ccColor3B colorFor(int w, float exact = -1.f) {
+        return tiny(exact) ? bucketColor(Cfg::kTinyIndex) : bucketColor(bucketOf(w));
+    }
+    // the window as text: with 2 decimals when they were measured, else whole frames
+    std::string windowText(int w, float exact) {
+        if (exact > 0.001f) {
+            char b[16];
+            std::snprintf(b, sizeof b, "%.2f", exact);
+            return b;
+        }
+        return std::to_string(w);
+    }
     // changes whenever a color is changed in the menu (then rings and the list are drawn again)
     long long colorKey() {
         long long k = 0;
-        for (int b = 0; b < kBucketCount; ++b) k = k * 31 + *Cfg::get().windowColor(b);
+        for (int b = 0; b <= Cfg::kTinyIndex; ++b) k = k * 31 + *Cfg::get().windowColor(b);
         return k;
     }
     ccColor4F c4(ccColor3B c, float a = 1.f) { return {c.r / 255.f, c.g / 255.f, c.b / 255.f, a}; }
@@ -91,7 +104,7 @@ namespace {
             auto it = chunks.find(i);
             if (it != chunks.end()) return it->second;
             auto node = CCNode::create();
-            auto draw = CCDrawNode::create();
+            auto draw = kt::newDrawNode();
             node->addChild(draw);
             root->addChild(node);
             dirty = true;
@@ -157,14 +170,15 @@ namespace {
 
     void addRing(counter::Cue const& c) {
         if (c.pos.x < -1e8f) return;     // no position known (old replay): number only shows top right
-        auto col = colorFor(c.window);
+        auto col = colorFor(c.window, c.exact);
         auto& chunk = g_ringsCh.at(g_ringsRoot, c.pos.x);
         float r = c.release ? 6.f : 9.f;
         float thick = c.release ? 2.6f : 3.6f;
         // black edge outside and inside the colored ring (like the reference): a wider black ring underneath
         donut(chunk.draw, c.pos, r, thick + 2.4f, {0.f, 0.f, 0.f, 1.f});
         donut(chunk.draw, c.pos, r, thick, c4(col, 1.f));
-        label(chunk.node, std::to_string(c.window), c.pos + ccp(-(r + 4.f), 0.f), c.release ? 0.3f : 0.4f, col, {1.f, 0.5f});
+        label(chunk.node, windowText(c.window, c.exact), c.pos + ccp(-(r + 4.f), 0.f), c.release ? 0.3f : 0.4f, col,
+              {1.f, 0.5f});
     }
 
     void updateRings(PlayLayer* pl, bool show) {
@@ -246,12 +260,14 @@ namespace {
                           w * tickMs(), tps / w);
         }
         g_last->setString(buf);
-        g_last->setColor(colorFor(c.window));
+        g_last->setColor(colorFor(c.window, c.exact));
     }
 
     // ---- left side bucket list, counting up one by one ----
+    // row 0: 0.7 frames or less (decimals), rows 1..9: the groups 0-1 ... 17+
+    constexpr int kRows = kBucketCount + 1;
     CCNode* g_stats = nullptr;
-    CCLabelBMFont* g_statNum[kBucketCount] = {};
+    CCLabelBMFont* g_statNum[kRows] = {};
     CCLabelBMFont* g_statPct = nullptr;
     CCLabelBMFont* g_statAvg = nullptr;
     long long g_statKey = -1;
@@ -272,22 +288,24 @@ namespace {
             g_stats = newRoot(pl->m_uiLayer, 90);
             auto win = CCDirector::get()->getWinSize();
             float y = win.height - 14.f;
-            for (int b = 0; b < kBucketCount; ++b) {
-                label(g_stats, bucketLabel(b), {6.f, y}, 0.4f, bucketColor(b), {0.f, 0.5f});
-                g_statNum[b] = label(g_stats, "0", {108.f, y}, 0.4f, bucketColor(b), {1.f, 0.5f});
+            for (int row = 0; row < kRows; ++row) {
+                int b = row == 0 ? Cfg::kTinyIndex : row - 1;
+                std::string name = row == 0 ? std::string("0-0.7:") : bucketLabel(b);
+                label(g_stats, name, {6.f, y}, 0.4f, bucketColor(b), {0.f, 0.5f});
+                g_statNum[row] = label(g_stats, "0", {108.f, y}, 0.4f, bucketColor(b), {1.f, 0.5f});
                 y -= 16.f;
             }
             g_statPct = label(g_stats, "0.00%", {6.f, 26.f}, 0.4f, {255, 255, 255}, {0.f, 0.5f});
             g_statAvg = label(g_stats, "0.00", {6.f, 10.f}, 0.4f, {255, 255, 255}, {0.f, 0.5f});
         }
 
-        int counts[kBucketCount] = {};
+        int counts[kRows] = {};
         int total = 0, shown = 0;
         float sum = 0.f;
-        auto add = [&](int w) {
+        auto add = [&](int w, float exact) {
             ++shown;
-            sum += w;
-            ++counts[bucketOf(w)];
+            sum += exact > 0.001f ? exact : static_cast<float>(w);    // the average with decimals when known
+            ++counts[tiny(exact) ? 0 : 1 + bucketOf(w)];
         };
         for (auto& r : counter::results()) {
             // 25+ frame windows (free inputs) are left out completely, like the reference
@@ -296,18 +314,18 @@ namespace {
             if (!pressFree) ++total;
             if (r.relFrame >= 0 && !relFree) ++total;
             if (counting) {                 // while counting: every window finished so far
-                if (r.counted && !pressFree) add(r.window());
-                if (r.relCounted && r.relFrame >= 0 && !relFree) add(r.relWindow());
+                if (r.counted && !pressFree) add(r.window(), r.exactWindow());
+                if (r.relCounted && r.relFrame >= 0 && !relFree) add(r.relWindow(), r.exactRelWindow());
             }
         }
         if (!counting) {                    // while playing: only what you have reached in this attempt
             auto& all = counter::cues();
             size_t n = std::min(counter::cueCursor(), all.size());
-            for (size_t i = 0; i < n; ++i) add(all[i].window);
+            for (size_t i = 0; i < n; ++i) add(all[i].window, all[i].exact);
         }
 
         char buf[48];
-        for (int b = 0; b < kBucketCount; ++b) g_statNum[b]->setString(std::to_string(counts[b]).c_str());
+        for (int row = 0; row < kRows; ++row) g_statNum[row]->setString(std::to_string(counts[row]).c_str());
         std::snprintf(buf, sizeof buf, "%.2f%%", total ? 100.f * shown / total : 0.f);
         g_statPct->setString(buf);
         std::snprintf(buf, sizeof buf, "%.2f", shown ? sum / shown : 0.f);
@@ -335,9 +353,9 @@ namespace {
             return;
         }
         if (!g_lines) {
-            g_lines = CCDrawNode::create();
+            g_lines = kt::newDrawNode();
             pl->m_objectLayer->addChild(g_lines, 9997);
-            g_cur = CCDrawNode::create();
+            g_cur = kt::newDrawNode();
             pl->m_objectLayer->addChild(g_cur, 9997);
             auto win = CCDirector::get()->getWinSize();
             g_text = CCLabelBMFont::create("", "bigFont.fnt");

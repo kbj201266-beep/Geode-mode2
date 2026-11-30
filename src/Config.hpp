@@ -8,13 +8,14 @@
     X(pathfinder, false) \
     X(layoutMode, false) X(practiceSync, false) \
     X(counterHud, true) X(counterSfx, true) X(ignoreInputs, true) X(counterOverlay, true) X(saveOnFinish, true) X(counterList, false) \
-    X(autoclicker, false) X(preciseCount, true)
+    X(autoclicker, false) X(preciseCount, true) X(hitboxFill, false)
 #define KT_FLOATS(X) \
     X(speed, 1.f) X(tps, 240.f) X(hitFill, 0.18f) X(hitBorder, 1.5f) X(trailAlpha, 1.f) X(cps, 10.f) \
-    X(btnScale, 0.55f) X(btnX, 0.92f) X(btnY, 0.55f)
+    X(btnScale, 0.55f) X(btnX, 0.92f) X(btnY, 0.55f) \
+    X(hitLine, 0.35f) X(boxFillAlpha, 1.f)
 // window counter colors (0xRRGGBB) for 0-1, 2, 3, 4, 5-6, 7-8, 9-12, 13-16 and 17+ frames (NaN GD look).
 // New key names (win1..win9), so the old 10-color settings do not mix into the new groups.
-#define KT_INTS(X) X(trailLen, 90) X(pathLen, 90) \
+#define KT_INTS(X) X(trailLen, 90) X(pathLen, 90) X(trailTicks, 480) \
     X(win1, 0xFF4D4D) X(win2, 0xFFA040) X(win3, 0xFFF05A) X(win4, 0xFFFFFF) X(win5, 0x7CF08C) \
     X(win6, 0x82C3FF) X(win7, 0x7C7CFF) X(win8, 0xB482FF) X(win9, 0xF57CF5)
 

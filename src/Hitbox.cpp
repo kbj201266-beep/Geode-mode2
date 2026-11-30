@@ -1,5 +1,10 @@
 // Hitboxes, hitbox trail, and Hitborders (NaN style "accurate gaps").
 //
+// Hitboxes and trail look like QOLMod's (own code, built from how QOLMod describes / draws them): thin 0.35
+// outlines, hazards red, blocks blue, breakable / passable cyan, orbs / pads / portals green, the player red with a
+// blue inner box (rotated box dark red), a trail of 480 ticks with presses green / releases cyan, darker with age.
+// They are also drawn in the level editor, while building and in the playtest.
+//
 // Hitborders: every object is grown by the player's size, so only the player's CENTER (yellow dot) matters:
 //   red   = hazards grown by half the outer player box + solids grown by half the inner box  -> center in red = death
 //   blue  = solids grown by half the outer player box                                         -> passable / landable
@@ -23,41 +28,43 @@ namespace {
     constexpr float kMargin = 400.f;   // extra x range so wide objects are not missed
     struct TrailBox {
         CCRect outer, inner;
+        uint8_t click;                 // 0 nothing, 1 a press started on this tick, 2 a release
     };
     std::deque<TrailBox> g_trail1, g_trail2;
+    uint8_t g_pendingClick[2] = {0, 0};   // press / release that the next trail box of player 1 / 2 gets
     std::deque<CCPoint> g_center1, g_center2;
     std::deque<CCPoint> g_clicks;      // where the clicks / releases happened (dots on the yellow line)
     constexpr char const* kNodeId = "kt-hitbox-node";
 
-    // Every object that has a hitbox is shown: hazards (spikes, saws) red, blocks / slopes blue, everything
-    // else you can touch (orbs, pads, portals, speed changers, collision blocks, coins...) green.
-    // Only decoration and triggers have no hitbox.
-    enum class Kind { Skip, Hazard, Solid, Special };
+    // Object hitboxes like QOLMod: hazards red, blocks / slopes blue, breakable and passable blocks cyan,
+    // everything you interact with (orbs, pads, portals, speed changers, coins) green. Decoration, triggers,
+    // collision blocks and other special objects have no hitbox drawn.
+    enum class Kind { Skip, Hazard, Solid, Special, Passable };
     Kind kindOf(GameObject* o) {
+        if (o->m_isTrigger) return Kind::Skip;
         switch (o->m_objectType) {
             case GameObjectType::Hazard:
             case GameObjectType::AnimatedHazard: return Kind::Hazard;
+            case GameObjectType::Breakable: return Kind::Passable;
             case GameObjectType::Solid:
-            case GameObjectType::Slope:
-            case GameObjectType::Breakable: return Kind::Solid;
+            case GameObjectType::Slope: return o->m_isPassable ? Kind::Passable : Kind::Solid;
             case GameObjectType::Decoration:
-            case GameObjectType::EnterEffectObject: return Kind::Skip;
-            case GameObjectType::Modifier:
+            case GameObjectType::EnterEffectObject:
             case GameObjectType::CollisionObject:
-            case GameObjectType::Special: return o->m_isTrigger ? Kind::Skip : Kind::Special;
-            default: return o->m_isTrigger ? Kind::Skip : Kind::Special;
+            case GameObjectType::Special: return Kind::Skip;
+            default: return Kind::Special;
         }
     }
 
     // ---- object cache: only hitbox objects, sorted by x ----
-    PlayLayer* g_owner = nullptr;
+    GJBaseGameLayer* g_owner = nullptr;
     unsigned g_count = 0;
     std::vector<GameObject*> g_sorted;
     int g_sortTick = 0;
 
     bool byX(GameObject* a, GameObject* b) { return a->getPositionX() < b->getPositionX(); }
 
-    void ensureCache(PlayLayer* pl) {
+    void ensureCache(GJBaseGameLayer* pl) {
         unsigned n = pl->m_objects ? pl->m_objects->count() : 0;
         if (pl == g_owner && n == g_count) {
             // moving objects (move triggers) change their x: keep the order right so none are missed.
@@ -106,18 +113,22 @@ namespace {
 
     // exactly the part of the level that is on screen (from the camera), so everything visible is drawn - also
     // when the camera is zoomed or moved by triggers
-    void viewRange(PlayLayer* pl, float& x0, float& x1) {
+    void viewRange(GJBaseGameLayer* pl, float& x0, float& x1, float* y0 = nullptr, float* y1 = nullptr) {
         auto win = CCDirector::get()->getWinSize();
         if (auto layer = pl->m_objectLayer) {
             auto a = layer->convertToNodeSpace(CCPoint(0.f, 0.f));
             auto b = layer->convertToNodeSpace(CCPoint(win.width, win.height));
             x0 = std::min(a.x, b.x) - 40.f;
             x1 = std::max(a.x, b.x) + 40.f;
-            if (std::isfinite(x0) && std::isfinite(x1) && x1 > x0 && x1 - x0 < 20000.f) return;
+            if (y0) *y0 = std::min(a.y, b.y) - 40.f;
+            if (y1) *y1 = std::max(a.y, b.y) + 40.f;
+            if (std::isfinite(x0) && std::isfinite(x1) && x1 > x0 && x1 - x0 < 60000.f) return;
         }
-        float px = pl->m_player1->getPositionX();
+        float px = pl->m_player1 ? pl->m_player1->getPositionX() : 0.f;
         x0 = px - win.width * 0.6f;
         x1 = px + win.width * 1.0f;
+        if (y0) *y0 = -1e9f;
+        if (y1) *y1 = 1e9f;
     }
 
     CCDrawNode* g_node = nullptr;     // kept as a pointer: no search through the level's children every frame
@@ -134,11 +145,14 @@ namespace {
         return g_node;
     }
 
+    // QOLMod style: thin outline (Line width, 0.35 by default), filled only when "Fill hitboxes" is on
     void poly(CCDrawNode* n, std::vector<CCPoint> const& v, ccColor3B c, bool fill, float alpha = 1.f) {
         auto& cfg = Cfg::get();
         ccColor4F border{c.r / 255.f, c.g / 255.f, c.b / 255.f, alpha};
-        ccColor4F fillC{border.r, border.g, border.b, fill ? cfg.hitFill * alpha : 0.f};
-        n->drawPolygon(const_cast<CCPoint*>(v.data()), static_cast<unsigned>(v.size()), fillC, cfg.hitBorder, border);
+        bool doFill = fill || cfg.hitboxFill;
+        ccColor4F fillC{border.r, border.g, border.b, doFill ? std::clamp(cfg.boxFillAlpha, 0.f, 1.f) * alpha : 0.f};
+        n->drawPolygon(const_cast<CCPoint*>(v.data()), static_cast<unsigned>(v.size()), fillC,
+                       std::clamp(cfg.hitLine, 0.05f, 4.f), border);
     }
 
     std::vector<CCPoint> corners(CCRect const& r) {
@@ -193,7 +207,7 @@ namespace {
             CCPoint c(r.getMidX(), r.getMidY());
             float rad = o->m_objectRadius * std::max(std::fabs(o->getScaleX()), std::fabs(o->getScaleY()));
             std::vector<CCPoint> pts;
-            constexpr int seg = 24;
+            constexpr int seg = 120;          // smooth circles (like QOLMod)
             for (int i = 0; i < seg; ++i) {
                 float a = 6.2831853f * i / seg;
                 pts.push_back(CCPoint(c.x + rad * std::cos(a), c.y + rad * std::sin(a)));
@@ -404,7 +418,7 @@ namespace {
     void pushCenter(std::deque<CCPoint>& t, PlayerObject* p) {
         if (!p) return;
         t.push_back(p->getPosition());
-        while (static_cast<int>(t.size()) > std::clamp(Cfg::get().trailLen * 4, 2, 1200)) t.pop_front();
+        while (static_cast<int>(t.size()) > std::clamp(Cfg::get().trailTicks, 10, 5000)) t.pop_front();
     }
 
     void drawCenter(CCDrawNode* n, std::deque<CCPoint> const& t, PlayerObject* p) {
@@ -430,6 +444,7 @@ namespace {
         viewRange(pl, x0, x1);
         forNear(x0, x1, [&](GameObject* obj) {
             auto kind = kindOf(obj);
+            if (kind == Kind::Passable) kind = Kind::Solid;      // landable like a block (no core if passable)
             if (kind == Kind::Solid && obj->m_objectType == GameObjectType::Slope && obj->m_slopeIsHazard) kind = Kind::Hazard;
             if (needsPolygon(obj)) {
                 auto shape = shapeOf(obj);
@@ -485,18 +500,23 @@ namespace {
         }
     }
 
-    // the hitbox colors of the reference (NaN GD / the game's own debug draw): pure red, blue and green
-    const ccColor3B kHazardCol{255, 0, 0};
-    const ccColor3B kSolidCol{0, 0, 255};
-    const ccColor3B kOtherCol{0, 255, 0};
+    // the hitbox colors of QOLMod (same as the game's own debug draw)
+    const ccColor3B kHazardCol{255, 0, 0};       // spikes, saws
+    const ccColor3B kSolidCol{0, 0, 255};        // blocks, slopes, the player's inner box
+    const ccColor3B kPassCol{0, 255, 255};       // breakable / passable blocks
+    const ccColor3B kOtherCol{0, 255, 0};        // orbs, pads, portals, coins
+    const ccColor3B kPlayerCol{255, 0, 0};       // the player's box
+    const ccColor3B kPlayerRotCol{170, 0, 0};    // the player's rotated box
+    ccColor4F c4f(ccColor3B c, float a) { return {c.r / 255.f, c.g / 255.f, c.b / 255.f, a}; }
 
     void drawObject(CCDrawNode* n, GameObject* o, float alpha) {
         ccColor3B col;
         switch (kindOf(o)) {
-            case Kind::Hazard: col = kHazardCol; break;          // spikes, saws: red
-            case Kind::Solid: col = kSolidCol; break;            // blocks, slopes: blue
+            case Kind::Hazard: col = kHazardCol; break;
+            case Kind::Solid: col = kSolidCol; break;
+            case Kind::Passable: col = kPassCol; break;
             case Kind::Skip: return;
-            default: col = kOtherCol; break;                     // portals, pads, orbs, coins...: green
+            default: col = kOtherCol; break;
         }
         // Circles for round hazards, triangles for slopes, oriented boxes for rotated objects, else a rect.
         if (isCircle(o)) {
@@ -507,13 +527,13 @@ namespace {
                 poly(n, tri, col, false, alpha);
                 return;
             }
-            // spike slope (like the reference picture): the triangle in blue, the deadly slanted side in red
-            poly(n, tri, kSolidCol, false, alpha);
+            // spike slope: the triangle in its block color, the deadly slanted side in red on top
+            poly(n, tri, col, false, alpha);
             for (size_t i = 0; i < tri.size(); ++i) {
                 auto& a = tri[i];
                 auto& b = tri[(i + 1) % tri.size()];
                 if (std::fabs(a.x - b.x) > 0.5f && std::fabs(a.y - b.y) > 0.5f)
-                    n->drawSegment(a, b, std::max(1.f, Cfg::get().hitBorder * 1.3f), {1.f, 0.f, 0.f, alpha});
+                    n->drawSegment(a, b, std::clamp(Cfg::get().hitLine, 0.05f, 4.f), c4f(kHazardCol, alpha));
             }
         } else if (o->m_orientedBox) {
             auto& c = o->m_orientedBox->m_corners;   // std::array<CCPoint, 4> in 2.2091
@@ -523,52 +543,55 @@ namespace {
         }
     }
 
-    // Player: a square "donut" - the outer hitbox as a thick red frame (hollow), the inner hitbox blue inside.
+    // Player like QOLMod: the rotated box (if the player has one) in dark red, the box in red, the inner box
+    // (30%) in blue - thin outlines, filled only with "Fill hitboxes".
     void drawPlayer(CCDrawNode* n, PlayerObject* p, float alpha) {
         if (!p) return;
+        if (p->m_orientedBox) {
+            auto& c = p->m_orientedBox->m_corners;
+            poly(n, std::vector<CCPoint>(c.begin(), c.end()), kPlayerRotCol, false, alpha);
+        }
         auto outer = p->getObjectRect();
-        float bw = std::max(1.5f, Cfg::get().hitBorder * 1.6f);
-        ccColor4F none{0.f, 0.f, 0.f, 0.f};
-        ccColor4F red{1.f, 0.f, 0.f, alpha};
-        auto o = corners(outer);
-        n->drawPolygon(o.data(), 4, none, bw, red);
-        ccColor4F blueFill{0.f, 0.f, 1.f, std::clamp(Cfg::get().hitFill + 0.35f, 0.f, 1.f) * alpha};
-        ccColor4F blue{0.f, 0.f, 1.f, alpha};
-        auto i = corners(innerOf(outer));
-        n->drawPolygon(i.data(), 4, blueFill, std::max(0.8f, bw * 0.6f), blue);
+        poly(n, corners(outer), kPlayerCol, false, alpha);
+        poly(n, corners(innerOf(outer)), kSolidCol, false, alpha);
     }
 
-    // Trail = the real hitbox of every physics tick, drawn one by one (nothing smoothed or joined): at 240 TPS
-    // that is 240 boxes per second of gameplay, at 360 TPS 360. The boxes are taken per tick, not per rendered
-    // frame, so the speedhack (or FPS) does not change how many there are.
-    // Red outline = outer hitbox, blue outline = inner hitbox.
+    // Trail = the real hitbox of every physics tick (one box per tick, not per drawn frame), like QOLMod:
+    // box red, inner box blue, the tick of a press green, of a release cyan, older boxes darker.
     void drawTrail(CCDrawNode* n, std::deque<TrailBox> const& t) {
         if (t.empty()) return;
         ccColor4F none{0.f, 0.f, 0.f, 0.f};
         float a = std::clamp(Cfg::get().trailAlpha, 0.05f, 1.f);     // "Trail opacity" slider
-        ccColor4F red{1.f, 0.f, 0.f, a}, blue{0.f, 0.f, 1.f, a};
-        float bw = std::max(0.3f, Cfg::get().hitBorder * 0.5f);
+        float bw = std::clamp(Cfg::get().hitLine, 0.05f, 4.f);
+        size_t n0 = t.size();
+        size_t i = 0;
         for (auto const& b : t) {
+            float age = n0 > 1 ? static_cast<float>(i) / static_cast<float>(n0 - 1) : 1.f;
+            float k = 0.35f + 0.65f * age;                              // darken by age (newest = full color)
+            ccColor3B oc = b.click == 1 ? ccColor3B{0, 255, 0} : b.click == 2 ? ccColor3B{0, 255, 255} : kPlayerCol;
+            ccColor4F outerC{oc.r / 255.f * k, oc.g / 255.f * k, oc.b / 255.f * k, a};
+            ccColor4F innerC{0.f, 0.f, k, a};
             auto o = corners(b.outer);
-            n->drawPolygon(o.data(), 4, none, bw, red);
-        }
-        for (auto const& b : t) {
-            auto i = corners(b.inner);
-            n->drawPolygon(i.data(), 4, none, bw, blue);
+            n->drawPolygon(o.data(), 4, none, bw, outerC);
+            auto in = corners(b.inner);
+            n->drawPolygon(in.data(), 4, none, bw, innerC);
+            ++i;
         }
     }
 
-    void push(std::deque<TrailBox>& t, PlayerObject* p) {
+    void push(std::deque<TrailBox>& t, PlayerObject* p, uint8_t& click) {
         if (!p) return;
         auto outer = p->getObjectRect();
-        t.push_back({outer, innerOf(outer)});
-        // the length setting is in 60 fps frames: 4 ticks each at 240 TPS
-        while (static_cast<int>(t.size()) > std::clamp(Cfg::get().trailLen * 4, 4, 2000)) t.pop_front();
+        t.push_back({outer, innerOf(outer), click});
+        click = 0;
+        // "Trail length (ticks)": how many ticks are kept (480 = 2 s at 240 TPS, like QOLMod)
+        while (static_cast<int>(t.size()) > std::clamp(Cfg::get().trailTicks, 10, 5000)) t.pop_front();
     }
 }
 
 // Called once per physics tick (Hooks.cpp): the trail gets one box per tick.
-void onTick(PlayLayer* pl) {
+// (the level or the editor's playtest)
+void onTick(GJBaseGameLayer* pl) {
     auto& c = Cfg::get();
     if (!pl->m_player1) return;
     bool dual = pl->m_gameState.m_isDualMode;
@@ -578,8 +601,8 @@ void onTick(PlayLayer* pl) {
         else g_center2.clear();
     }
     if (!c.hitboxTrail) return;
-    push(g_trail1, pl->m_player1);
-    if (dual) push(g_trail2, pl->m_player2);
+    push(g_trail1, pl->m_player1, g_pendingClick[0]);
+    if (dual) push(g_trail2, pl->m_player2, g_pendingClick[1]);
     else g_trail2.clear();
 }
 
@@ -600,11 +623,15 @@ void reset() {
     g_center1.clear();
     g_center2.clear();
     g_clicks.clear();
+    g_pendingClick[0] = g_pendingClick[1] = 0;
 }
 
-// a click or release (yours, the bot's or the autoclicker's): a dot on the yellow line
-void onClick(PlayLayer* pl) {
-    if (!Cfg::get().hitborders || !pl || !pl->m_player1) return;
+// a click or release (yours, the bot's or the autoclicker's): the next trail box is green (press) or cyan
+// (release), and with hitborders a dot on the yellow line
+void onClick(GJBaseGameLayer* pl, bool down, bool p1) {
+    if (!pl || !pl->m_player1) return;
+    g_pendingClick[p1 ? 0 : 1] = down ? 1 : 2;
+    if (!Cfg::get().hitborders || !p1) return;
     g_clicks.push_back(pl->m_player1->getPosition());
     while (g_clicks.size() > 200) g_clicks.pop_front();
     // dots that are older than the yellow line are dropped with it
@@ -664,6 +691,52 @@ static void drawAll(PlayLayer* pl, CCDrawNode* node, Cfg const& c) {
     if (c.playerHitbox || c.hitboxes) {
         drawPlayer(node, pl->m_player1, 1.f);
         if (pl->m_gameState.m_isDualMode) drawPlayer(node, pl->m_player2, 1.f);
+    }
+}
+
+// Level editor (also while building, not only in playtest): every object on screen gets its hitbox; in a
+// playtest also the player and the trail. Objects are added / moved all the time while building, so nothing
+// is cached here - the editor's objects are simply checked against the visible area every frame.
+void updateEditor(LevelEditorLayer* ed) {
+    auto& c = Cfg::get();
+    if (!ed || !ed->m_objectLayer) return;
+    auto node = static_cast<CCDrawNode*>(ed->m_objectLayer->getChildByID(kNodeId));
+    bool playing = ed->m_playbackMode != PlaybackMode::Not;
+    bool any = c.hitboxes || (playing && (c.playerHitbox || c.hitboxTrail));
+    if (!any) {
+        if (node) node->clear();
+        return;
+    }
+    if (!node) {
+        node = CCDrawNode::create();
+        node->setID(kNodeId);
+        ed->m_objectLayer->addChild(node, 9999);
+    }
+    node->clear();
+    static int s_errors = 0;
+    try {
+        if (playing && c.hitboxTrail) {
+            drawTrail(node, g_trail1);
+            drawTrail(node, g_trail2);
+        }
+        if (c.hitboxes && ed->m_objects) {
+            float x0, x1, y0, y1;
+            viewRange(ed, x0, x1, &y0, &y1);
+            for (auto obj : CCArrayExt<GameObject*>(ed->m_objects)) {
+                if (!obj || kindOf(obj) == Kind::Skip || obj->m_isNoTouch) continue;
+                auto r = objRect(obj);
+                if (!validRect(r)) continue;
+                if (r.getMaxX() < x0 || r.getMinX() > x1 || r.getMaxY() < y0 || r.getMinY() > y1) continue;
+                drawObject(node, obj, 1.f);
+            }
+        }
+        if (playing && (c.playerHitbox || c.hitboxes)) {
+            drawPlayer(node, ed->m_player1, 1.f);
+            if (ed->m_gameState.m_isDualMode) drawPlayer(node, ed->m_player2, 1.f);
+        }
+    } catch (...) {
+        node->clear();
+        if (s_errors++ < 5) log::warn("[hitbox] editor drawing failed");
     }
 }
 

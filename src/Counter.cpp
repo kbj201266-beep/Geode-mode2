@@ -63,9 +63,13 @@ namespace {
     bool isRefine(int side) { return side >= RefDownEarly; }
 
     // Decimal windows: after the whole-frame edge of a side is found (frame N works, N+1 dies), the edge is
-    // searched between them with kSub physics steps per frame (8 -> 1/8 frame = 0.52 ms at 240 TPS), like an
-    // input between two frames (Click Between Frames). Binary search: 3 extra runs per edge.
-    constexpr int kSub = 8;
+    // searched between them with the input placed BETWEEN two frames, like Click Between Frames: the tick of the
+    // input is split in two physics steps - up to the exact moment, the input, the rest. Only those two steps
+    // differ from a normal run. Binary search, kRefineSteps runs per edge -> 1/128 frame, 2 real decimals.
+    // (Before, the decimal runs asked the game for 8 small steps per frame, but GD rounds every update to whole
+    // 1/240 s ticks - nothing was really split and the decimals came out in coarse 1/8 steps like .38 / .50.)
+    constexpr int kRefineSteps = 7;
+    constexpr int kConverge = 4;         // a shifted run that matches the unshifted one this many ticks: survived
 
     constexpr int kSurvive = 120;        // a shifted run must also survive this many ticks after the input
 
@@ -169,11 +173,29 @@ namespace {
         bool canFix = false;                 // the replay has a recorded path or frame fixes
         int glitches = 0;                    // deaths the baseline passed because the recording passed there
         int k = 0, dir = 0, off = 0;
-        // decimal windows: the running trial steps kSub times per frame; its frames are counted by the mod itself
+        // decimal windows: the running trial puts its moved input(s) between two frames (see kRefineSteps)
         bool refining = false;
-        int refLo = 0, refHi = kSub, refMid = kSub / 2;   // binary search, in 1/kSub frames past the whole edge
-        int refBase = 0, refStep = 0;        // sub-frame of the first step after the respawn, steps run since
+        float refLo = 0.f, refHi = 1.f, refMid = 0.5f;   // binary search, in frames past the whole-frame edge
+        int refIter = 0;
+        struct Split { int tick; float tau; bool down; bool p1; };   // input at time tick + tau
+        std::vector<Split> splits;
+        size_t splitIdx = 0;
+        bool splitBroken = false;            // the game did not split the tick as asked: result unknown
+        int refineFails = 0;                 // broken splits in this count (5 -> decimals switched off)
+        bool refineOff = false;
+        float lastX = 0.f, tickDx = 0.f;     // player x before this tick, and how far it moved in one tick
+        int lastXFrame = -1;
         bool sideDied = false;               // the whole-frame search of this side ended with a death
+
+        // Faster counting: the unshifted run of a click (control run) is remembered tick by tick. A shifted run
+        // whose player is back in exactly the same state for kConverge ticks will do exactly the same from then
+        // on - it survived, no need to play it to the end.
+        struct Sig { float x, y; double yv; unsigned flags; };
+        std::vector<Sig> ctrl;
+        int ctrlBase = 0;
+        bool ctrlOk = false;
+        int convergeFrom = INT_MAX, convergeRun = 0;
+        int convergedRuns = 0;               // statistics for the log
         int limit = 0;                       // clicks that can be counted (all, or those before the replay dies)
         int deathFrame = 0;
         std::chrono::steady_clock::time_point t0;
@@ -207,10 +229,21 @@ namespace {
         }
         g_lastProg = p;
     }
-    int frameOf(GJBaseGameLayer* l) {
-        // decimal trial: frames are 1/kSub of a frame, counted by the counting burst itself (one per step)
-        if (s.refining && s.phase == Phase::Trial) return s.refBase + s.refStep;
-        return rawFrame(l) + (s.phase != Phase::Idle ? s.frameShift : 0);
+    int frameOf(GJBaseGameLayer* l) { return rawFrame(l) + (s.phase != Phase::Idle ? s.frameShift : 0); }
+
+    // the player's state in one number set, to see whether a shifted run is back on the unshifted one
+    S::Sig sigOf(PlayerObject* p) {
+        unsigned f = 0;
+        int bit = 0;
+        for (bool b : {p->m_isShip, p->m_isBird, p->m_isBall, p->m_isDart, p->m_isRobot, p->m_isSpider, p->m_isSwing,
+                       p->m_isUpsideDown, p->m_isOnGround, p->m_isDashing, p->m_isSideways, p->m_isGoingLeft})
+            f |= (b ? 1u : 0u) << bit++;
+        auto pos = p->getPosition();
+        return {pos.x, pos.y, p->m_yVelocity, f ^ (static_cast<unsigned>(p->m_vehicleSize * 1000.f) << 16)};
+    }
+    bool sameSig(S::Sig const& a, S::Sig const& b) {
+        return a.flags == b.flags && std::fabs(a.x - b.x) < 0.001f && std::fabs(a.y - b.y) < 0.001f &&
+               std::fabs(a.yv - b.yv) < 1e-4;
     }
     bool hasPos(CCPoint const& p) { return p.x > kNoPos / 2; }
 
@@ -684,6 +717,9 @@ namespace {
     // (it would reorder inputs, or the release would come before its press / after the next click).
     bool makeTrial(int click, int off, int side) {
         s.refining = false;
+        s.splits.clear();
+        s.convergeFrom = INT_MAX;
+        s.convergeRun = 0;
         if (click >= 0 && isRefine(side)) return makeRefineTrial(click, side);
         s.trial = s.macro;
         if (click < 0) {
@@ -723,37 +759,72 @@ namespace {
         }
         s.fixUntil = std::min(s.fixUntil, s.trial[c.down].frame);
         s.checkFrame = c.checkFrame;
+        // the shifted run can be compared with the unshifted one once both versions of the moved input(s)
+        // have happened
+        int last = std::max(s.trial[c.down].frame, s.macro[c.down].frame);
+        if (c.rel >= 0) last = std::max({last, s.trial[c.rel].frame, s.macro[c.rel].frame});
+        s.convergeFrom = last + 1;
         return true;
     }
 
-    // Decimal trial: every frame of the replay is multiplied by kSub (the game then steps kSub times per frame),
-    // and the input is moved past its whole-frame edge by refMid / kSub of a frame.
+    // Decimal trial: the moved input(s) happen at time (frame + shift) with a fractional shift - between two
+    // frames. They are taken out of the normal input list and put in at the exact moment by the counting burst
+    // (planStep / splitInject). Every other input stays on its frame.
     bool makeRefineTrial(int click, int side) {
         auto& c = s.clicks[click];
         auto& r = s.results[click];
         s.trial = s.macro;
-        for (auto& in : s.trial) in.frame *= kSub;
+        s.splits.clear();
+        s.splitIdx = 0;
+        s.splitBroken = false;
         bool relOnly = side == RefRelEarly || side == RefRelLate;
         bool early = side == RefDownEarly || side == RefRelEarly;
         int edge = side == RefDownEarly ? r.early : side == RefDownLate ? r.late
                  : side == RefRelEarly ? r.relEarly : r.relLate;
-        int sh = (early ? -1 : 1) * (edge * kSub + s.refMid);
-        int next = c.nextPress * kSub;
+        double shift = (early ? -1.0 : 1.0) * (edge + static_cast<double>(s.refMid));
+        std::vector<int> moved;
         if (relOnly) {
             if (c.rel < 0) return false;
-            s.trial[c.rel].frame += sh;
-            if (s.trial[c.rel].frame <= s.trial[c.down].frame || s.trial[c.rel].frame >= next) return false;
+            moved.push_back(c.rel);
         } else {
-            s.trial[c.down].frame += sh;
-            if (c.rel >= 0) s.trial[c.rel].frame += sh;
-            if (s.trial[c.down].frame >= next) return false;
-            if (s.trial[c.down].frame < s.cpFrame[click] * kSub + 1) return false;   // before the respawn point
+            moved.push_back(c.down);
+            if (c.rel >= 0) moved.push_back(c.rel);
         }
-        for (size_t i = 1; i < s.trial.size(); ++i) {
-            if (s.trial[i].frame < s.trial[i - 1].frame) return false;
+        int lastTick = 0;
+        for (int idx : moved) {
+            auto const& in = s.macro[idx];
+            double t = in.frame + shift;
+            int k = static_cast<int>(std::floor(t));
+            float tau = static_cast<float>(t - k);
+            if (std::fabs(tau - 0.5f) < 1e-4f) tau = 0.5f + 1e-4f;      // keep both split steps clear of x.5
+            if (tau < 1e-4f) tau = 1e-4f;
+            s.splits.push_back({k, tau, in.down, in.p1});
+            lastTick = std::max({lastTick, in.frame, k + 2});
         }
-        s.checkFrame = c.checkFrame * kSub;
-        s.fixUntil = 0;
+        // keep away from the neighbours: the split needs the tick before / after the input for itself
+        double tDown = s.macro[c.down].frame + (relOnly ? 0.0 : shift);
+        if (relOnly) {
+            double tRel = s.macro[c.rel].frame + shift;
+            if (tRel <= s.macro[c.down].frame + 2 || tRel >= c.nextPress - 2) return false;
+        } else {
+            if (tDown >= c.nextPress - 2) return false;
+            int start = s.cpOk[click] == 1 ? s.cpFrame[click] : 1;
+            if (tDown < start + 2) return false;                         // before the respawn point
+        }
+        for (size_t i = 1; i < s.splits.size(); ++i) {                   // two splits may not share ticks
+            auto& a = s.splits[i - 1];
+            auto& b = s.splits[i];
+            int aEnd = a.tau >= 0.5f ? a.tick + 2 : a.tick + 1;
+            int bStart = b.tau >= 0.5f ? b.tick : b.tick - 1;
+            if (bStart < aEnd) return false;
+        }
+        // the moved inputs leave the normal list (highest index first, so the others keep their place)
+        std::sort(moved.rbegin(), moved.rend());
+        for (int idx : moved) s.trial.erase(s.trial.begin() + idx);
+        s.checkFrame = c.checkFrame;
+        // from a checkpoint the physics run free; a full restart follows the recording until just before
+        s.fixUntil = s.cpOk[click] == 1 ? 0 : std::min(s.cpFrame[click], static_cast<int>(std::floor(tDown)) - 2);
+        s.convergeFrom = lastTick + 1;
         s.refining = true;
         return true;
     }
@@ -769,6 +840,8 @@ namespace {
         s.off = 0;
         s.calibIdx = 0;
         s.sideDied = false;
+        s.ctrl.clear();
+        s.ctrlOk = false;
         s.lines.clear();
         ++s.trialSerial;
     }
@@ -803,16 +876,18 @@ namespace {
     // next frame died) and the click is counted from an exact checkpoint. Returns false if not measured.
     bool startRefine(int refSide) {
         auto& r = s.results[s.k];
-        bool exactCp = s.k < static_cast<int>(s.cpOk.size()) && s.cpOk[s.k] == 1;
-        if (!Cfg::get().preciseCount || !exactCp) return false;
+        // checkpoint (1) or verified full restart (2): both reproduce the recording
+        bool exact = s.k < static_cast<int>(s.cpOk.size()) && (s.cpOk[s.k] == 1 || s.cpOk[s.k] == 2);
+        if (!Cfg::get().preciseCount || s.refineOff || !exact) return false;
         if (!s.sideDied) {
             fracOf(r, refSide) = 0.f;      // edge set by another input / the search limit: no decimals past it
             return false;
         }
         s.dir = refSide;
-        s.refLo = 0;
-        s.refHi = kSub;
-        s.refMid = kSub / 2;
+        s.refLo = 0.f;
+        s.refHi = 1.f;
+        s.refMid = 0.5f;
+        s.refIter = 0;
         s.sideDied = false;
         return true;
     }
@@ -843,13 +918,23 @@ namespace {
     void refineResult(bool ok) {
         if (ok) s.refLo = s.refMid;
         else s.refHi = s.refMid;
-        if (s.refHi - s.refLo > 1) {
-            s.refMid = (s.refLo + s.refHi) / 2;
+        if (++s.refIter < kRefineSteps) {
+            s.refMid = (s.refLo + s.refHi) * 0.5f;
             return;
         }
-        // the edge lies between refLo and refHi: take the middle (1/16 frame from either)
-        float frac = (s.refLo + s.refHi) * 0.5f / kSub;
-        fracOf(s.results[s.k], s.dir) = frac;
+        // the edge lies between refLo and refHi (1/128 frame apart): take the middle
+        fracOf(s.results[s.k], s.dir) = (s.refLo + s.refHi) * 0.5f;
+        nextSide();
+    }
+
+    // the game did not split the tick as asked (time warp, another mod...): this edge stays whole frames
+    void refineAbort() {
+        fracOf(s.results[s.k], s.dir) = -1.f;
+        if (++s.refineFails >= 5 && !s.refineOff) {
+            s.refineOff = true;
+            log::warn("[counter] decimal windows: the game did not split ticks as expected 5 times - whole frames "
+                      "only for the rest of this count");
+        }
         nextSide();
     }
 
@@ -880,6 +965,9 @@ namespace {
     void complete() {
         buildCues();
         autosave();          // results are always saved with the replay
+        float secs = std::chrono::duration<float>(std::chrono::steady_clock::now() - s.t0).count();
+        log::info("[counter] counted in {:.1f}s: {} runs ended early (back on the unshifted run), decimals {}",
+                  secs, s.convergedRuns, s.refineOff ? "switched off (game did not split ticks)" : "on");
         int fb = s.fallbacks, br = s.broken;
         std::string extra;
         if (fb) extra += ", " + std::to_string(fb) + " via restart";
@@ -944,6 +1032,7 @@ namespace {
             int kk = s.k;
             auto& st = s.cpOk[s.k];
             std::string died = " (died f" + std::to_string(s.lastDeathFrame) + " obj " + std::to_string(s.lastDeathId) + ")";
+            s.ctrlOk = ok;               // its tick-by-tick states are the reference for the shifted runs
             if (ok) {
                 if (st == -1) {
                     st = 1;
@@ -977,16 +1066,17 @@ namespace {
                       st == 1 ? "checkpoint" : st == 2 ? "restart" : st == 0 ? "checkpoint failed -> restart"
                       : st == 3 ? "not reproducible" : "checkpoint, next offset", s.lastTrial);
         } else if (isRefine(s.dir)) {
-            // decimal step: 1/kSub frames past the whole-frame edge
+            // decimal step: the input refMid frames past the whole-frame edge (between two frames)
             bool early = s.dir == RefDownEarly || s.dir == RefRelEarly;
             s.lastTrial = std::string(s.dir <= RefDownLate ? "click " : "release ") + "edge " + (early ? "-" : "+") +
-                          fmt::format("{:.3f}", s.refMid / static_cast<float>(kSub)) + (ok ? " ok" : " died");
-            if (!s.trialPath.empty()) {
+                          fmt::format("{:.3f}", s.refMid) + (s.splitBroken ? " ?" : ok ? " ok" : " died");
+            if (!s.trialPath.empty() && !ok) {
                 s.lines.push_back({s.trialPath, ok});
                 if (s.lines.size() > kMaxLines) s.lines.erase(s.lines.begin());
                 ++s.trialSerial;
             }
-            refineResult(ok);
+            if (s.splitBroken) refineAbort();
+            else refineResult(ok);
         } else {
             s.lastTrial = std::string(s.dir <= DownLate ? "click " : "release ") + (s.off > 0 ? "+" : "") +
                           std::to_string(s.off) + (ok ? " ok" : " died f" + std::to_string(s.lastDeathFrame) +
@@ -1155,8 +1245,35 @@ void beforeStep(GJBaseGameLayer* l) {
             }
             ++s.nextCp;
         }
-    } else if (s.phase == Phase::Trial && f % (s.refining ? 2 * kSub : 2) == 0 && l->m_player1) {
-        s.trialPath.push_back(l->m_player1->getPosition());     // (decimal trials: same density as normal)
+    } else if (s.phase == Phase::Trial && f % 2 == 0 && l->m_player1) {
+        s.trialPath.push_back(l->m_player1->getPosition());
+    }
+    if (s.phase == Phase::Trial && l->m_player1) {
+        auto p = l->m_player1;
+        // how far the player moves in one tick (to check that a split tick really was split)
+        float x = p->getPositionX();
+        if (s.lastXFrame >= 0 && f == s.lastXFrame + 1) s.tickDx = x - s.lastX;
+        if (f != s.lastXFrame) { s.lastX = x; s.lastXFrame = f; }
+        // unshifted run: remember every tick. Shifted run: back on it for kConverge ticks = survived
+        if (!l->m_gameState.m_isDualMode) {
+            int i = f - s.ctrlBase;
+            if (s.dir == Control) {
+                if (i >= 0 && i < 100000) {
+                    if (static_cast<size_t>(i) >= s.ctrl.size()) s.ctrl.resize(static_cast<size_t>(i) + 1, S::Sig{});
+                    s.ctrl[i] = sigOf(p);
+                }
+            } else if (s.ctrlOk && f >= s.convergeFrom && i >= 0 && static_cast<size_t>(i) < s.ctrl.size() &&
+                       !s.trialDead && !s.reached) {
+                if (sameSig(sigOf(p), s.ctrl[i])) {
+                    if (++s.convergeRun >= kConverge) {
+                        s.reached = true;
+                        ++s.convergedRuns;
+                    }
+                } else {
+                    s.convergeRun = 0;
+                }
+            }
+        }
     }
     // survived until the check frame: success, whatever happens later in the same burst of steps
     if (active() && s.checkFrame > 0 && f >= s.checkFrame && !s.trialDead) s.reached = true;
@@ -1239,12 +1356,71 @@ bool onEndAnimation() {
 bool holdAttempts() { return active() || s.ownReset || playing(); }
 bool restartPending() { return s.restartAfter; }
 
-// Decimal trials: the counting burst runs the game one small step (1 / (TPS * kSub) s) at a time
-float refineDt() {
-    if (!active() || !s.refining || s.needReset) return 0.f;
-    return 1.f / (Cfg::get().currentTps() * kSub);
+// Decimal trials: what the counting burst runs next. Normal ticks up to the tick of a moved input, then that
+// tick split in two steps with the input put in between (see Split): input at tick + tau ->
+//   tau >= 0.5: [tick, tick+tau) and [tick+tau, tick+2)       tau < 0.5: [tick-1, tick+tau) and [tick+tau, tick+1)
+// so both steps are at least half a tick long (GD rounds every update to whole steps of 1/240 s).
+StepPlan planStep(GJBaseGameLayer* l) {
+    StepPlan p;
+    if (!active() || !s.refining || s.needReset || s.splitBroken) return p;
+    int f = frameOf(l);
+    if (s.splitIdx >= s.splits.size()) {
+        p.kind = StepPlan::Ticks;
+        p.ticks = 4;
+        return p;
+    }
+    auto const& sp = s.splits[s.splitIdx];
+    bool late = sp.tau >= 0.5f;
+    int start = late ? sp.tick : sp.tick - 1;
+    if (f < start) {
+        p.kind = StepPlan::Ticks;
+        p.ticks = std::min(4, start - f);
+    } else if (f == start) {
+        p.kind = StepPlan::Split;
+        p.a = late ? sp.tau : 1.0 + sp.tau;
+        p.b = late ? 2.0 - sp.tau : 1.0 - sp.tau;
+        p.frame = f;
+        p.tickDx = s.tickDx;
+    } else {
+        // the run went past the split (should not happen): its result cannot be trusted
+        s.splitBroken = true;
+    }
+    return p;
 }
-void refineStepped() { if (s.refining) ++s.refStep; }
+
+// between the two steps of a split tick: the moved input happens now
+void splitInject(GJBaseGameLayer* l) {
+    if (s.splitIdx >= s.splits.size()) return;
+    auto const& sp = s.splits[s.splitIdx];
+    s.injecting = true;
+    l->handleButton(sp.down, 1, sp.p1);
+    s.injecting = false;
+}
+
+// After a split tick: check that the game really ran one step of each length (the player moved about a / b
+// ticks' worth), and keep the frame numbers lined up with real ticks.
+void splitDone(GJBaseGameLayer* l, StepPlan const& p, int stepsA, int stepsB, float xA0, float xA1) {
+    bool ok = stepsA >= 1 && stepsB >= 1;
+    if (ok && std::fabs(p.tickDx) > 0.2f) {
+        float moved = xA1 - xA0;
+        float want = static_cast<float>(p.a) * p.tickDx;
+        if (std::fabs(moved - want) > 0.25f * std::fabs(p.tickDx) + 0.05f) ok = false;
+    }
+    if (!ok) {
+        static int s_logged = 0;
+        if (s_logged++ < 5)
+            log::warn("[counter] decimal step not split as asked (steps {} / {}): this edge stays whole frames",
+                      stepsA, stepsB);
+        s.splitBroken = true;
+        return;
+    }
+    // the split covered 2 ticks of time: if the game ran another number of steps, shift the frame numbers back
+    int ran = rawFrame(l) + s.frameShift - p.frame;
+    s.frameShift += 2 - ran;
+    ++s.splitIdx;
+}
+
+double tickSeconds() { return 1.0 / Cfg::get().currentTps(); }
 
 // the current physics tick (GD's progress counter / its step), for other tools that count in ticks
 int tickOf(GJBaseGameLayer* l) { return l ? rawFrame(l) : 0; }
@@ -1265,10 +1441,15 @@ void onReset(PlayLayer* pl) {
         // after a checkpoint respawn the game's frame counter may not continue where the checkpoint was
         // taken: line our frames up with the checkpoint (plus the calibration offset of the control run)
         s.frameShift = s.pendingCp >= 0 ? s.pendingCp - rawFrame(pl) + calibShift() : 0;
-        // decimal trial: the first step after the respawn is sub-frame (checkpoint frame + calibration) * kSub
-        if (s.refining) {
-            s.refBase = (s.pendingCp >= 0 ? s.pendingCp + calibShift() : 0) * kSub;
-            s.refStep = 0;
+        // a new run of the trial: its splits start over, the unshifted run is recorded from here
+        s.splitIdx = 0;
+        s.splitBroken = false;
+        s.lastXFrame = -1;
+        s.convergeRun = 0;
+        if (s.phase == Phase::Trial && s.dir == Control) {
+            s.ctrl.clear();
+            s.ctrlOk = false;
+            s.ctrlBase = frameOf(pl);
         }
         s.reached = false;
         // put back everything the game's checkpoint forgot
@@ -1361,7 +1542,8 @@ void update(PlayLayer* pl) {
         }
         return;
     }
-    if (s.completed || s.reached) finish(true);
+    if (s.splitBroken) finish(false);     // decimal run that could not be split: result unknown (refineAbort)
+    else if (s.completed || s.reached) finish(true);
     else if (s.trialDead) finish(false);
 }
 
@@ -1459,6 +1641,11 @@ std::string startCounting() {
     s.canFix = !s.track.empty();
     for (auto& in : s.macro) if (in.fix) s.canFix = true;
     s.glitches = 0;
+    s.refineFails = 0;
+    s.refineOff = false;
+    s.convergedRuns = 0;
+    s.ctrl.clear();
+    s.ctrlOk = false;
     s.phase = Phase::Baseline;
     makeTrial(-1, 0, DownEarly);
     s.needReset = true;
@@ -1553,7 +1740,8 @@ std::string infoText() {
         // decimal window, and the exact click rate needed for it (TPS / window)
         float tpsNow = Cfg::get().currentTps();
         auto dec = [tpsNow](float v) {
-            return v > 0.001f ? fmt::format(" = {:.3f}f, {:.3f} Hz", v, tpsNow / v) : std::string();
+            return v > 0.001f ? fmt::format(" = {:.2f}f, {:.2f} ms, {:.2f} Hz", v, v * 1000.f / tpsNow, tpsNow / v)
+                              : std::string();
         };
         if (r.counted) {
             if (shownWindow(r.window()))

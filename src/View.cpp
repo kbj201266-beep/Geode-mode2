@@ -236,12 +236,13 @@ namespace {
         // The exact click rate: a window that lasts L seconds is always hit when your inputs come at least every
         // L seconds, so Hz = 1 / L = TPS / (window in frames) - shown with decimals, not rounded.
         if (c.exact > 0.001f) {
-            // Decimal windows (like the reference): whole frames, the exact length, in ms, and the Hz
-            std::snprintf(buf, sizeof buf, "%s%df  (%.3f)\n%.3f ms\n%.3f Hz", c.release ? "release " : "", c.window,
+            // Decimal windows (like the reference): whole frames, the exact length (2 decimals, measured to
+            // 1/128 frame), in ms, and the Hz
+            std::snprintf(buf, sizeof buf, "%s%df  (%.2f)\n%.2f ms\n%.2f Hz", c.release ? "release " : "", c.window,
                           c.exact, c.exact * tickMs(), tps / c.exact);
         } else {
             float w = static_cast<float>(std::max(1, c.window));
-            std::snprintf(buf, sizeof buf, "%s%df\n%.3f ms\n%.3f Hz", c.release ? "release " : "", c.window,
+            std::snprintf(buf, sizeof buf, "%s%df\n%.2f ms\n%.2f Hz", c.release ? "release " : "", c.window,
                           w * tickMs(), tps / w);
         }
         g_last->setString(buf);

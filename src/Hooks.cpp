@@ -11,6 +11,7 @@
 #include "Common.hpp"
 #include <Geode/modify/PlayLayer.hpp>
 #include <Geode/modify/GJBaseGameLayer.hpp>
+#include <Geode/modify/LevelEditorLayer.hpp>
 #include <Geode/modify/MenuLayer.hpp>
 #include <Geode/modify/CCScheduler.hpp>
 #include <Geode/modify/EffectGameObject.hpp>
@@ -68,6 +69,9 @@ namespace {
     PlayLayer* g_ready = nullptr;
 
     int g_steps = 0;          // physics steps run so far (to see whether a counting burst moved the game at all)
+    int g_fullSteps = 0;      // the same without half ticks
+    // > 0: the next update() runs exactly this much time (decimal windows), not GD's rounded ticks
+    double g_forcedDelta = 0.0;
     int g_idleBursts = 0;     // counting bursts in a row that ran no physics step
     int g_warnIn = -1;        // frames until the "tools are on" warning for someone else's level (-1 = none)
 
@@ -293,10 +297,19 @@ class $modify(KtBaseLayer, GJBaseGameLayer) {
         (void)self.setHookPriority("GJBaseGameLayer::processCommands", Priority::First);
         (void)self.setHookPriority("GJBaseGameLayer::handleButton", Priority::First);
         (void)self.setHookPriority("GJBaseGameLayer::update", Priority::First);
+        (void)self.setHookPriority("GJBaseGameLayer::getModifiedDelta", Priority::First);
+    }
+
+    // GD rounds the time of every update to whole ticks (and keeps the rest for later). The counter's decimal
+    // runs need steps of an exact length, so while they run this returns exactly the asked time.
+    double getModifiedDelta(float dt) {
+        if (g_forcedDelta > 0.0) return g_forcedDelta;
+        return GJBaseGameLayer::getModifiedDelta(dt);
     }
 
     void processCommands(float dt, bool isHalfTick, bool isLastTick) {
         ++g_steps;
+        if (!isHalfTick) ++g_fullSteps;
         if (!isHalfTick) {
             auto& c = Cfg::get();
             if (c.showTps) kt::speed::onStep();     // only measured when it is shown
@@ -306,19 +319,23 @@ class $modify(KtBaseLayer, GJBaseGameLayer) {
         if (!isHalfTick) kt::autoclick::onStep(this);    // inside the step: recorded like a real click
         GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
         kt::counter::afterStep();
-        // hitbox trail / center line: one point per physics tick (so it follows the TPS), also while counting
-        if (!isHalfTick && g_ready && static_cast<GJBaseGameLayer*>(g_ready) == this) {
-            kt::hitbox::onTick(g_ready);
-        }
+        // hitbox trail / center line: one point per physics tick (so it follows the TPS), also while counting,
+        // and in the editor's playtest
+        if (!isHalfTick && (ktIsLevel() || ktIsEditor())) kt::hitbox::onTick(this);
+    }
+
+    bool ktIsLevel() { return g_ready && static_cast<GJBaseGameLayer*>(g_ready) == this; }
+    bool ktIsEditor() {
+        auto ed = GameManager::sharedState()->m_levelEditorLayer;
+        return ed && static_cast<GJBaseGameLayer*>(ed) == this;
     }
 
     void handleButton(bool down, int button, bool isPlayer1) {
         if (!kt::counter::filterInput(down, button, isPlayer1)) return;
         kt::counter::onInput(this, down, button, isPlayer1);
         GJBaseGameLayer::handleButton(down, button, isPlayer1);
-        // hitborders: a dot on the yellow line at every click / release of player 1
-        if (button == 1 && isPlayer1 && g_ready && static_cast<GJBaseGameLayer*>(g_ready) == this && !g_fastForward)
-            kt::hitbox::onClick(g_ready);
+        // trail: the tick of a press green, of a release cyan; hitborders: a dot on the yellow line
+        if (button == 1 && !g_fastForward && (ktIsLevel() || ktIsEditor())) kt::hitbox::onClick(this, down, isPlayer1);
     }
 
     // Window counter: as many game steps per rendered frame as fit into ~14 ms. Each run that finishes is
@@ -335,15 +352,34 @@ class $modify(KtBaseLayer, GJBaseGameLayer) {
                 kt::counter::update(pl);                     // finish the run / respawn for the next one
                 if (!kt::counter::isCounting()) break;
                 if (kt::counter::pendingReset()) continue;
-                // decimal windows: this run steps 8 times per frame, one small step per call, counted by the
-                // counter itself (so the inputs land between two normal frames)
-                if (float sub = kt::counter::refineDt(); sub > 0.f) {
-                    GJBaseGameLayer::update(sub);
-                    kt::counter::refineStepped();
+                // decimal windows: whole ticks up to the moved input, then its tick split in two steps with the
+                // input in between (like Click Between Frames). GD's own rounding to whole ticks is bypassed only
+                // for these steps (getModifiedDelta below returns exactly the asked length).
+                auto plan = kt::counter::planStep(this);
+                double tick = kt::counter::tickSeconds();
+                if (plan.kind == kt::counter::StepPlan::Ticks) {
+                    g_forcedDelta = plan.ticks * tick;
+                    GJBaseGameLayer::update(static_cast<float>(g_forcedDelta));
+                    g_forcedDelta = 0.0;
+                } else if (plan.kind == kt::counter::StepPlan::Split) {
+                    auto p1 = this->m_player1;
+                    float x0 = p1 ? p1->getPositionX() : 0.f;
+                    int s0 = g_fullSteps;
+                    g_forcedDelta = plan.a * tick;
+                    GJBaseGameLayer::update(static_cast<float>(g_forcedDelta));
+                    int stepsA = g_fullSteps - s0;
+                    float x1 = p1 ? p1->getPositionX() : 0.f;
+                    kt::counter::splitInject(this);
+                    int s1 = g_fullSteps;
+                    g_forcedDelta = plan.b * tick;
+                    GJBaseGameLayer::update(static_cast<float>(g_forcedDelta));
+                    g_forcedDelta = 0.0;
+                    kt::counter::splitDone(this, plan, stepsA, g_fullSteps - s1, x0, x1);
                 } else {
                     GJBaseGameLayer::update(dt);
                 }
-                if (std::chrono::steady_clock::now() - t0 > std::chrono::milliseconds(14)) break;
+                // ~24 ms of counting per drawn frame (the menu and the Stop button still react)
+                if (std::chrono::steady_clock::now() - t0 > std::chrono::milliseconds(24)) break;
             }
         }
         // the game must actually step while counting; if another mod stops it, say so instead of hanging
@@ -384,6 +420,23 @@ class $modify(KtBaseLayer, GJBaseGameLayer) {
         float step = 0.f;
         int n = kt::speed::planSteps(dt, step);
         for (int i = 0; i < n; ++i) GJBaseGameLayer::update(step);
+    }
+};
+
+// Level editor: hitboxes while building (every object on screen) and in the playtest (player + trail too).
+class $modify(KtEditorLayer, LevelEditorLayer) {
+    // called every frame in the editor, while building and while playtesting
+    void updateVisibility(float dt) {
+        LevelEditorLayer::updateVisibility(dt);
+        kt::hitbox::updateEditor(this);
+    }
+    void onPlaytest() {
+        kt::hitbox::reset();               // a new playtest starts with an empty trail
+        LevelEditorLayer::onPlaytest();
+    }
+    void onStopPlaytest() {
+        LevelEditorLayer::onStopPlaytest();
+        kt::hitbox::reset();
     }
 };
 

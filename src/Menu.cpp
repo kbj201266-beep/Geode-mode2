@@ -371,15 +371,18 @@ namespace {
                     addSlider("CPS (clicks / s)", &c.cps, nullptr, 1.f, 60.f, "%.1f", true);
                     break;
                 case Hitbox:
-                    m_step = 26.f;
-                    addToggle("Show hitboxes", c.hitboxes);
+                    // QOLMod look: thin outlines (0.35), no fill, trail of 480 ticks - also in the level editor
+                    m_step = 23.f;
+                    addToggle("Show hitboxes (also in editor)", c.hitboxes);
                     addToggle("Player hitbox", c.playerHitbox);
                     addToggle("Hitbox trail", c.hitboxTrail);
                     addToggle("Hitborders (NaN style)", c.hitborders);
-                    addSlider("Trail length", nullptr, &c.trailLen, 5.f, 200.f, "%.0f");
+                    addToggle("Fill hitboxes", c.hitboxFill);
+                    addSlider("Trail length (ticks)", nullptr, &c.trailTicks, 10.f, 2000.f, "%.0f");
                     addSlider("Trail opacity", &c.trailAlpha, nullptr, 0.05f, 1.f, "%.2f");
-                    addSlider("Fill opacity", &c.hitFill, nullptr, 0.f, 1.f, "%.2f");
-                    addSlider("Border width", &c.hitBorder, nullptr, 0.5f, 4.f, "%.1f");
+                    addSlider("Fill opacity", &c.boxFillAlpha, nullptr, 0.f, 1.f, "%.2f");
+                    addSlider("Line width", &c.hitLine, nullptr, 0.1f, 2.f, "%.2f");
+                    addSlider("Hitborder width", &c.hitBorder, nullptr, 0.5f, 4.f, "%.1f");
                     break;
                 case Path:
                     addToggle("Pathfinder (experimental)", c.pathfinder);
@@ -476,8 +479,8 @@ namespace {
             m_step = 20.f;               // three switches in the space of two (the tab does not scroll)
             addToggle("Show Rings (circles with the window)", Cfg::get().counterOverlay);
             addToggle("Show Results List", Cfg::get().counterList);
-            // 1/8-frame precision (like inputs between frames): about 3x slower counting
-            addToggle("Decimal Windows (1/8 frame, slower)", Cfg::get().preciseCount);
+            // exact windows with 2 decimals (inputs between frames, like CBF): a few extra runs per click
+            addToggle("Decimal Windows (2 decimals, ms, Hz)", Cfg::get().preciseCount);
 
             // window colors: 0-1 2 3 4 5-6 7-8 9-12 13-16 17+ frames - tap a color to change it
             text("Colors", 0.f, m_y, 0.3f, kText, m_content);

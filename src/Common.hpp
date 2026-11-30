@@ -10,8 +10,9 @@ namespace kt {
 namespace hitbox {
     void enter();              // new level: forget cached objects and nodes
     void update(PlayLayer*);   // draws hitboxes / borders / trail each frame
-    void onTick(PlayLayer*);   // once per physics tick: adds one trail box
-    void onClick(PlayLayer*);  // a click / release: a dot on the yellow center line (hitborders)
+    void updateEditor(LevelEditorLayer*);   // the same in the level editor (building and playtest)
+    void onTick(GJBaseGameLayer*);          // once per physics tick: adds one trail box (level or editor)
+    void onClick(GJBaseGameLayer*, bool down, bool p1);   // a click / release: trail color, hitborder dot
     void reset();              // clears trail history (on every death / restart)
 }
 
@@ -172,8 +173,19 @@ namespace counter {
     bool onEndAnimation();       // end animation / end screen while counting: blocked (true), counts as survived
     bool holdAttempts();         // counting, its restart or the bot: the attempt counter must not go up
     bool restartPending();       // the counter restarts the level on the next frame
-    float refineDt();            // > 0: the running trial measures decimals - step the game by this dt (one step)
-    void refineStepped();        // one such step was run
+    // decimal windows: the counting burst asks what to run next (normal ticks, or one tick split in two steps
+    // with a moved input put in between, like Click Between Frames)
+    struct StepPlan {
+        enum Kind { Normal, Ticks, Split } kind = Normal;
+        int ticks = 0;            // Ticks: run this many whole ticks
+        double a = 0.0, b = 0.0;  // Split: the two step lengths in ticks
+        int frame = 0;            // Split: frame the split starts on
+        float tickDx = 0.f;       // Split: how far the player moves in one tick (to check the split)
+    };
+    StepPlan planStep(GJBaseGameLayer* l);
+    void splitInject(GJBaseGameLayer* l);
+    void splitDone(GJBaseGameLayer* l, StepPlan const& p, int stepsA, int stepsB, float xA0, float xA1);
+    double tickSeconds();        // length of one tick at the counting TPS
     int tickOf(GJBaseGameLayer* l);   // current physics tick (GD's progress counter goes up 2 per tick)
     void openSoundsFolder();     // your own window sounds: 1.wav .. 9.wav, one per group (.ogg / .mp3 work too)
     void playCue(int window);    // the sound of one window group (0-1, 2, 3, 4, 5-6, 7-8, 9-12, 13-16, 17+)

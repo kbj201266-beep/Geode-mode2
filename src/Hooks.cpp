@@ -78,6 +78,7 @@ namespace {
     // during normal play (before, the forced steps were given in seconds, the game ran no step at all and the
     // counter stopped with "the game ran no physics steps").
     double g_deltaScale = 0.0, g_sumR = 0.0, g_sumDt = 0.0;
+    int g_forcedIdle = 0;     // exact-time updates in a row that ran no step (with the resume timer done)
     int g_idleBursts = 0;     // counting bursts in a row that ran no physics step
     int g_warnIn = -1;        // fallback frames for the warning if the level start could not be held
     bool g_warnPending = false;   // someone else's level: the warning comes before the level starts
@@ -406,17 +407,32 @@ class $modify(KtBaseLayer, GJBaseGameLayer) {
                 // input in between (like Click Between Frames). GD's own rounding to whole ticks is bypassed only
                 // for these steps (getModifiedDelta below returns exactly the asked length).
                 auto plan = kt::counter::planStep(this);
-                double tick = kt::counter::tickSeconds();
+                // One game tick in seconds: GD's step is 1/TPS, shorter inside a time warp (below 1).
+                double tick = kt::counter::tickSeconds() * std::min(1.0, static_cast<double>(m_gameState.m_timeWarp));
+                // GD's update() runs NO physics while its resume timer counts down (a few frames after every
+                // respawn / checkpoint load). Before, the decimal runs treated that first empty frame as "the game
+                // does not run exact steps" and switched decimals off for the whole count. Now the timer simply
+                // counts down first (an update of zero time: no step, nothing carried over).
+                if (plan.kind != kt::counter::StepPlan::Normal && m_resumeTimer > 0) {
+                    m_extraDelta = 0.0;
+                    GJBaseGameLayer::update(0.f);
+                    if (std::chrono::steady_clock::now() - t0 > std::chrono::milliseconds(24)) break;
+                    continue;
+                }
                 if (plan.kind == kt::counter::StepPlan::Ticks) {
                     int before = g_steps;
                     g_forcedDelta = plan.ticks * tick;
                     GJBaseGameLayer::update(static_cast<float>(g_forcedDelta));
                     g_forcedDelta = 0.0;
                     if (g_steps == before) {
-                        // the game does not run steps of a given length: no decimals, but keep counting
-                        // (before, this ended the whole count with "the game ran no physics steps")
-                        kt::counter::refineUnsupported(g_deltaScale);
+                        // no step although the timer was done: give it a few more tries before giving up
+                        if (++g_forcedIdle > 30) {
+                            kt::counter::refineUnsupported(g_deltaScale);
+                            g_forcedIdle = 0;
+                        }
                         GJBaseGameLayer::update(dt);
+                    } else {
+                        g_forcedIdle = 0;
                     }
                 } else if (plan.kind == kt::counter::StepPlan::Split) {
                     auto p1 = this->m_player1;

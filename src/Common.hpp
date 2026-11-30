@@ -198,7 +198,7 @@ namespace counter {
     void refineUnsupported(double scale);   // exact-length steps do not run: decimals off for this count
     int tickOf(GJBaseGameLayer* l);   // current physics tick (GD's progress counter goes up 2 per tick)
     void openSoundsFolder();     // your own window sounds: 1.wav .. 9.wav, one per group (.ogg / .mp3 work too)
-    void playCue(int window);    // the sound of one window group (0-1, 2, 3, 4, 5-6, 7-8, 9-12, 13-16, 17+)
+    void playCue(int window, float exact = -1.f);   // the sound of one window group (0-1, 1-2, ... 10+)
 }
 
 namespace view {

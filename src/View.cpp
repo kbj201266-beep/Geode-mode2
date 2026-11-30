@@ -3,7 +3,7 @@
 //    and a donut ring for every press / release the moment its window is finished - one by one.
 //  - while playing (yourself or the bot): the run's path, and the donut rings appear one by one as you reach
 //    each press / release. Top right: the window of the last one, in frames and milliseconds (2 decimals).
-//  - "Show Results List": the 0-1:, 2:, 3:, 4:, 5-6:, 7-8:, 9-12:, 13-16:, 17+: list on the left. It also counts up one by one: while counting
+//  - "Show Results List": the 0-1:, 1-2:, 2-3:, ... 10+: list on the left. It also counts up one by one: while counting
 //    it grows with every finished window, while playing with every press / release you reach.
 //
 // Performance: nothing here is rebuilt every frame. Nodes are created once per level and kept as pointers,
@@ -24,23 +24,19 @@ namespace kt::view {
 namespace {
     constexpr float kChunk = 480.f;
 
-    // window groups and their colors (like NaN GD): 0-1, 2, 3, 4, 5-6, 7-8, 9-12, 13-16, 17+ frames.
-    // The groups live in Config.hpp (the sounds use the same groups). The colors are set in the
-    // Window counter tab (tap a color to change it).
+    // window groups and their colors like NaN's CBF counter: 0-1, 1-2, 2-3, 3-4, 4-5, 5-6, 6-8, 8-10, 10+
+    // frames, by the window length with decimals. The groups live in Config.hpp (the sounds use the same
+    // groups). The colors are set in the Window counter tab (tap a color to change it).
     constexpr int kBucketCount = Cfg::kWindowGroups;
 
-    int bucketOf(int w) { return Cfg::windowGroup(w); }
+    int bucketOf(int w, float exact = -1.f) { return Cfg::windowGroup(w, exact); }
     std::string bucketLabel(int b) { return std::string(Cfg::windowGroupName(b)) + ":"; }
     ccColor3B bucketColor(int b) {
         int v = *Cfg::get().windowColor(b);
         return {static_cast<GLubyte>((v >> 16) & 0xFF), static_cast<GLubyte>((v >> 8) & 0xFF),
                 static_cast<GLubyte>(v & 0xFF)};
     }
-    // a window measured with decimals that is 0.7 frames or less: its own color (pink and red mixed)
-    bool tiny(float exact) { return exact > 0.f && exact <= Cfg::kTinyWindow + 1e-4f; }
-    ccColor3B colorFor(int w, float exact = -1.f) {
-        return tiny(exact) ? bucketColor(Cfg::kTinyIndex) : bucketColor(bucketOf(w));
-    }
+    ccColor3B colorFor(int w, float exact = -1.f) { return bucketColor(bucketOf(w, exact)); }
     // the window as text: with 2 decimals when they were measured, else whole frames
     std::string windowText(int w, float exact) {
         if (exact > 0.001f) {
@@ -53,7 +49,7 @@ namespace {
     // changes whenever a color is changed in the menu (then rings and the list are drawn again)
     long long colorKey() {
         long long k = 0;
-        for (int b = 0; b <= Cfg::kTinyIndex; ++b) k = k * 31 + *Cfg::get().windowColor(b);
+        for (int b = 0; b < kBucketCount; ++b) k = k * 31 + *Cfg::get().windowColor(b);
         return k;
     }
     ccColor4F c4(ccColor3B c, float a = 1.f) { return {c.r / 255.f, c.g / 255.f, c.b / 255.f, a}; }
@@ -247,25 +243,74 @@ namespace {
         auto& c = all[idx];
         char buf[128];
         float tps = Cfg::get().currentTps();
-        // The exact click rate: a window that lasts L seconds is always hit when your inputs come at least every
-        // L seconds, so Hz = 1 / L = TPS / (window in frames) - shown with decimals, not rounded.
-        if (c.exact > 0.001f) {
-            // Decimal windows (like the reference): whole frames, the exact length (2 decimals, measured to
-            // 1/128 frame), in ms, and the Hz
-            std::snprintf(buf, sizeof buf, "%s%df  (%.2f)\n%.2f ms\n%.2f Hz", c.release ? "release " : "", c.window,
-                          c.exact, c.exact * tickMs(), tps / c.exact);
-        } else {
-            float w = static_cast<float>(std::max(1, c.window));
-            std::snprintf(buf, sizeof buf, "%s%df\n%.2f ms\n%.2f Hz", c.release ? "release " : "", c.window,
-                          w * tickMs(), tps / w);
-        }
+        // Like the reference: the window in frames with 2 decimals (measured between frames, 1/128 frame),
+        // its length in ms (2 decimals) and the click rate that is sure to hit it: Hz = 1 / length = TPS / frames
+        // (0.77 frames -> 3.21 ms -> 312 Hz). Without decimals (they could not be measured) whole frames.
+        float len = c.exact > 0.001f ? c.exact : static_cast<float>(std::max(1, c.window));
+        if (c.exact > 0.001f)
+            std::snprintf(buf, sizeof buf, "%s%.2ff\n%.2f ms\n%.0f Hz", c.release ? "release " : "", len,
+                          len * tickMs(), tps / len);
+        else
+            std::snprintf(buf, sizeof buf, "%s%df\n%.2f ms\n%.0f Hz", c.release ? "release " : "", c.window,
+                          len * tickMs(), tps / len);
         g_last->setString(buf);
         g_last->setColor(colorFor(c.window, c.exact));
     }
 
+    // ---- title card when counting starts (like NaN's CBF counter videos) ----
+    // Black screen: the level's name on the left, the colorful legend of the window groups on the right
+    // ("4-5 Frames (<60Hz FP)" / "(16.7-20.8ms)"), biggest group at the top. A few seconds, then it fades out.
+    void showTitleCard(PlayLayer* pl) {
+        auto scene = CCDirector::get()->getRunningScene();
+        if (!scene || !pl) return;
+        if (auto old = scene->getChildByID("kt-title-card")) old->removeFromParentAndCleanup(true);
+        auto win = CCDirector::get()->getWinSize();
+        auto card = CCLayerColor::create({0, 0, 0, 255});
+        card->setID("kt-title-card");
+        card->setCascadeOpacityEnabled(true);
+
+        std::string name = pl->m_level ? std::string(pl->m_level->m_levelName) : std::string();
+        auto title = CCLabelBMFont::create(name.c_str(), "bigFont.fnt");
+        title->setAnchorPoint({0.f, 0.5f});
+        title->setPosition({win.width * 0.05f, win.height * 0.6f});
+        float maxW = win.width * 0.40f;
+        title->setScale(std::min(1.1f, maxW / std::max(1.f, title->getContentSize().width)));
+        card->addChild(title);
+
+        float tps = Cfg::get().currentTps();
+        float msPer = 1000.f / tps;
+        constexpr int n = Cfg::kWindowGroups;
+        float step = (win.height - 24.f) / (n * 2);
+        float y = win.height - 12.f - step / 2.f;
+        for (int g = n - 1; g >= 0; --g) {
+            float lo = Cfg::kGroupLo[g];
+            bool last = g == n - 1;
+            float hi = last ? 0.f : Cfg::kGroupLo[g + 1];
+            char l1[96], l2[64];
+            if (g == 0) std::snprintf(l1, sizeof l1, "0-1 Frames (>%.0fHz FP)", tps);
+            else if (last) std::snprintf(l1, sizeof l1, "%g+ Frames (<%.0fHz FP)", lo, tps / lo);
+            else std::snprintf(l1, sizeof l1, "%g-%g Frames (<%.0fHz FP)", lo, hi, tps / lo);
+            if (last) std::snprintf(l2, sizeof l2, "(%.1fms+)", lo * msPer);
+            else std::snprintf(l2, sizeof l2, "(%.1f-%.1fms)", lo * msPer, hi * msPer);
+            auto col = bucketColor(g);
+            for (char const* txt : {static_cast<char const*>(l1), static_cast<char const*>(l2)}) {
+                auto lab = CCLabelBMFont::create(txt, "bigFont.fnt");
+                lab->setAnchorPoint({1.f, 0.5f});
+                lab->setScale(std::min(0.36f, (step + 1.f) / 32.f));
+                lab->setColor(col);
+                lab->setPosition({win.width - 10.f, y});
+                card->addChild(lab);
+                y -= step;
+            }
+        }
+        scene->addChild(card, 10000);
+        card->runAction(CCSequence::create(CCDelayTime::create(3.5f), CCFadeOut::create(0.6f), CCRemoveSelf::create(),
+                                           nullptr));
+    }
+
     // ---- left side bucket list, counting up one by one ----
-    // row 0: 0.7 frames or less (decimals), rows 1..9: the groups 0-1 ... 17+
-    constexpr int kRows = kBucketCount + 1;
+    // one row per group: 0-1, 1-2, 2-3, 3-4, 4-5, 5-6, 6-8, 8-10, 10+
+    constexpr int kRows = kBucketCount;
     CCNode* g_stats = nullptr;
     CCLabelBMFont* g_statNum[kRows] = {};
     CCLabelBMFont* g_statPct = nullptr;
@@ -289,10 +334,8 @@ namespace {
             auto win = CCDirector::get()->getWinSize();
             float y = win.height - 14.f;
             for (int row = 0; row < kRows; ++row) {
-                int b = row == 0 ? Cfg::kTinyIndex : row - 1;
-                std::string name = row == 0 ? std::string("0-0.7:") : bucketLabel(b);
-                label(g_stats, name, {6.f, y}, 0.4f, bucketColor(b), {0.f, 0.5f});
-                g_statNum[row] = label(g_stats, "0", {108.f, y}, 0.4f, bucketColor(b), {1.f, 0.5f});
+                label(g_stats, bucketLabel(row), {6.f, y}, 0.4f, bucketColor(row), {0.f, 0.5f});
+                g_statNum[row] = label(g_stats, "0", {108.f, y}, 0.4f, bucketColor(row), {1.f, 0.5f});
                 y -= 16.f;
             }
             g_statPct = label(g_stats, "0.00%", {6.f, 26.f}, 0.4f, {255, 255, 255}, {0.f, 0.5f});
@@ -305,7 +348,7 @@ namespace {
         auto add = [&](int w, float exact) {
             ++shown;
             sum += exact > 0.001f ? exact : static_cast<float>(w);    // the average with decimals when known
-            ++counts[tiny(exact) ? 0 : 1 + bucketOf(w)];
+            ++counts[bucketOf(w, exact)];
         };
         for (auto& r : counter::results()) {
             // 25+ frame windows (free inputs) are left out completely, like the reference
@@ -417,6 +460,10 @@ void update(PlayLayer* pl) {
     }
     auto& c = Cfg::get();
     bool counting = counter::isCounting();
+    // counting just started: the title card with the level name and the colored legend
+    static bool s_wasCounting = false;
+    if (counting && !s_wasCounting) showTitleCard(pl);
+    s_wasCounting = counting;
     updateCounting(pl, counting);       // the counting progress is always shown, whatever the overlay switch
     updatePath(pl, false);              // the white path line of the replay is not drawn any more
     updateRings(pl, c.counterOverlay);

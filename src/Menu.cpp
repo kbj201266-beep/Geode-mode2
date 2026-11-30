@@ -484,8 +484,8 @@ namespace {
 
             // window colors: 0-1 2 3 4 5-6 7-8 9-12 13-16 17+ frames - tap a color to change it
             text("Colors", 0.f, m_y, 0.3f, kText, m_content);
-            // the last button is the color of windows of 0.7 frames or less (decimal windows)
-            constexpr int groups = Cfg::kWindowGroups + 1;
+            // one button per group: 0-1, 1-2, 2-3, 3-4, 4-5, 5-6, 6-8, 8-10, 10+ frames
+            constexpr int groups = Cfg::kWindowGroups;
             float x0 = 62.f, gap = (cw - x0 + 6.f) / groups;
             for (int b = 0; b < groups; ++b) {
                 auto spr = CCSprite::create("square02b_001.png");
@@ -499,7 +499,7 @@ namespace {
                 btn->setPosition({x0 + gap * b, m_y});
                 m_contentMenu->addChild(btn);
                 m_swatches.push_back(spr);
-                auto l = CCLabelBMFont::create(b == Cfg::kTinyIndex ? "0.7-" : Cfg::windowGroupName(b), "bigFont.fnt");
+                auto l = CCLabelBMFont::create(Cfg::windowGroupName(b), "bigFont.fnt");
                 l->setScale(0.17f);
                 l->setColor({20, 20, 20});
                 l->setPosition({x0 + gap * b, m_y});
@@ -519,9 +519,9 @@ namespace {
 
         // tap a window color: it switches to the next color of the palette
         void onSwatch(CCObject* s) {
-            static constexpr int kPalette[] = {0xFF4D4D, 0xFFA040, 0xFFF05A, 0xFFFFFF, 0x7CF08C, 0x3CC864,
-                                               0x5ADCAA, 0x82C3FF, 0x3C8CFF, 0x7C7CFF, 0xB482FF, 0xF57CF5,
-                                               0xFF3CA0, 0xFA4BA0, 0xA0A0A0};
+            static constexpr int kPalette[] = {0xF34D86, 0xF34F53, 0xEFAF5F, 0xF4F789, 0x96F198, 0x93F4F3,
+                                               0x79B6F3, 0x7872F3, 0xB072F3, 0xFFFFFF, 0xFF3CA0, 0x3CC864,
+                                               0x3C8CFF, 0xA0A0A0};
             constexpr int n = sizeof(kPalette) / sizeof(kPalette[0]);
             int b = static_cast<CCNode*>(s)->getTag();
             int* col = Cfg::get().windowColor(b);
@@ -540,7 +540,7 @@ namespace {
         // 1 = 0-1f, 2 = 2f, 3 = 3f, 4 = 4f, 5 = 5-6f, 6 = 7-8f, 7 = 9-12f, 8 = 13-16f, 9 = 17+f
         void onSounds(CCObject*) {
             counter::openSoundsFolder();
-            note("Optional: 1.wav-9.wav replace the built-in sounds (0-1 ... 17+)");
+            note("Optional: 1.wav-9.wav replace the built-in sounds (0-1 ... 10+)");
         }
 
         // Record from the counter tab: the level restarts when you resume and your run is recorded

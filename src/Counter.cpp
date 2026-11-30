@@ -1312,7 +1312,7 @@ void beforeStep(GJBaseGameLayer* l) {
             ++s.cueCursor;
             if (c.frame != f) continue;
             // the window number is shown bottom right (with the Hz you need, see View.cpp), not in the middle
-            if (Cfg::get().counterSfx) playCue(c.window);
+            if (Cfg::get().counterSfx) playCue(c.window, c.exact);
         }
     }
 }
@@ -1894,8 +1894,9 @@ void openSoundsFolder() {
     (void)utils::file::openFolder(soundsDir());
 }
 
-void playCue(int window) {
-    int group = Cfg::windowGroup(window);       // 0 = 0-1f, 1 = 2f, 2 = 3f, 3 = 4f, 4 = 5-6f ... 8 = 17+f
+void playCue(int window, float exact) {
+    // 0 = 0-1f (thunk), 1 = 1-2f, 2 = 2-3f, 3 = 3-4f, 4 = 4-5f, 5.. = 5-6f, 6-8f, 8-10f, 10+f (dings, higher)
+    int group = Cfg::windowGroup(window, exact);
     // 1) your own file for exactly this group (1.wav .. 9.wav) plays as it is
     std::string path = customSound(group + 1);
     float pitch = 1.f;
@@ -1905,7 +1906,7 @@ void playCue(int window) {
         if (!path.empty()) pitch = std::pow(2.f, (group == 4 ? 1 : 2) / 12.f);
     }
     // 3) the built-in sounds, one per group, made to sound like the reference video:
-    //    0-1 a low "thunk", 2 / 3 / 4 / 5-6 / 7+ a bell ding at -6 / -1 / 0 / +1 / +2 semitones
+    //    0-1 a low "thunk", 1-2 / 2-3 / 3-4 / 4-5 / 5+ a bell ding at -6 / -1 / 0 / +1 / +2 semitones
     if (path.empty()) {
         auto name = "cue_" + std::to_string(group + 1) + ".wav";
         path = std::string(Mod::get()->expandSpriteName(name.c_str()));

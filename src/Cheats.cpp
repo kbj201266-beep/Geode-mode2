@@ -143,6 +143,17 @@ void onAttemptStart(PlayLayer* pl, bool newLevel) {
 }
 
 bool tainted() { return g_tainted; }
+
+// Auto Safe Mode, at the source: the game's own "save percentage" / "level completed" / rewards are refused for
+// an attempt that used a tool. Before, only test mode was switched on - the game still saved a new best in some
+// cases (deaths, practice, restarts).
+bool blockSaves() {
+    if (!Cfg::get().safeMode) return false;
+    auto pl = PlayLayer::get();
+    if (!pl) return false;
+    if (!g_tainted) check(pl);      // a tool switched on just now also counts
+    return g_tainted;
+}
 }
 
 namespace kt::speed {
@@ -160,10 +171,12 @@ namespace {
     }
 
     // The speedhack only acts while a level is really being played: not in menus, not while paused,
-    // not on the level-complete screen.
+    // not on the level-complete screen, and not while you are dead - the death effect and the wait until the
+    // respawn run at normal speed.
     float levelSpeed() {
         auto pl = PlayLayer::get();
         if (!pl || pl->m_isPaused || pl->m_hasCompletedLevel || pl->m_levelEndAnimationStarted) return 1.f;
+        if ((pl->m_player1 && pl->m_player1->m_isDead) || (pl->m_player2 && pl->m_player2->m_isDead)) return 1.f;
         return userSpeed();
     }
 }

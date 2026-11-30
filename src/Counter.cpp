@@ -1422,6 +1422,16 @@ void splitDone(GJBaseGameLayer* l, StepPlan const& p, int stepsA, int stepsB, fl
 
 double tickSeconds() { return 1.0 / Cfg::get().currentTps(); }
 
+// The game ran no step when asked for an exact time: decimals are switched off for this count (whole frames
+// still counted normally) and the running decimal run is dropped.
+void refineUnsupported(double scale) {
+    if (!s.refineOff)
+        log::warn("[counter] decimal windows: the game ran no step for an exact time (time scale {:.3f}) - whole "
+                  "frames only for this count", scale);
+    s.refineOff = true;
+    if (s.refining) s.splitBroken = true;
+}
+
 // the current physics tick (GD's progress counter / its step), for other tools that count in ticks
 int tickOf(GJBaseGameLayer* l) { return l ? rawFrame(l) : 0; }
 

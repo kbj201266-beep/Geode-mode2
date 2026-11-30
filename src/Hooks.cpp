@@ -12,6 +12,8 @@
 #include <Geode/modify/PlayLayer.hpp>
 #include <Geode/modify/GJBaseGameLayer.hpp>
 #include <Geode/modify/LevelEditorLayer.hpp>
+#include <Geode/modify/GJGameLevel.hpp>
+#include <Geode/modify/GameStatsManager.hpp>
 #include <Geode/modify/MenuLayer.hpp>
 #include <Geode/modify/CCScheduler.hpp>
 #include <Geode/modify/EffectGameObject.hpp>
@@ -72,19 +74,27 @@ namespace {
     int g_fullSteps = 0;      // the same without half ticks
     // > 0: the next update() runs exactly this much time (decimal windows), not GD's rounded ticks
     double g_forcedDelta = 0.0;
+    // GD's getModifiedDelta does not return plain seconds: what it returns per second of real time is measured
+    // during normal play (before, the forced steps were given in seconds, the game ran no step at all and the
+    // counter stopped with "the game ran no physics steps").
+    double g_deltaScale = 0.0, g_sumR = 0.0, g_sumDt = 0.0;
     int g_idleBursts = 0;     // counting bursts in a row that ran no physics step
-    int g_warnIn = -1;        // frames until the "tools are on" warning for someone else's level (-1 = none)
+    int g_warnIn = -1;        // fallback frames for the warning if the level start could not be held
+    bool g_warnPending = false;   // someone else's level: the warning comes before the level starts
 
-    // Entering someone else's level (online / main levels, not your own editor levels) with tools on: the game
-    // pauses and a warning with an OK button says which tools are on and whether the run can be saved.
+    std::string cheatWarningText(std::string const& tools) {
+        std::string text = "These tools are on:\n<cy>" + tools + "</c>\n\n";
+        if (Cfg::get().safeMode) text += "Auto Safe Mode is on: <cg>nothing of this run is saved</c> (no new best, no completion).";
+        else text += "<cr>Auto Safe Mode is OFF</c> - this run could be saved with cheats!";
+        return text;
+    }
+
+    // Fallback only (the level had already started): pause and warn.
     void cheatWarning(PlayLayer* pl) {
         auto tools = kt::safe::toolsOnList();
         if (tools.empty()) return;
         if (!pl->m_isPaused && !pl->m_hasCompletedLevel) pl->pauseGame(false);
-        std::string text = "These tools are on:\n<cy>" + tools + "</c>\n\n";
-        if (Cfg::get().safeMode) text += "Auto Safe Mode is on: <cg>this run will NOT be saved</c> (no new best, no completion).";
-        else text += "<cr>Auto Safe Mode is OFF</c> - this run could be saved with cheats!";
-        FLAlertLayer::create(nullptr, "Warning", text, "OK", nullptr)->show();
+        FLAlertLayer::create(nullptr, "Warning", cheatWarningText(tools), "OK", nullptr)->show();
     }
 
     // everything that holds pointers into a level lets go of them while that level still exists
@@ -160,8 +170,26 @@ class $modify(KtPlayLayer, PlayLayer) {
         if (auto guard = LevelGuard::create(this)) this->addChild(guard);
         g_ready = this;
         g_idleBursts = 0;
-        // someone else's level: warn about tools a moment after it is on screen
-        g_warnIn = (m_level && m_level->m_levelType != GJLevelType::Editor) ? 20 : -1;
+        // someone else's level: the warning comes BEFORE the level starts (startGame below waits for OK)
+        g_warnPending = m_level && m_level->m_levelType != GJLevelType::Editor;
+        g_warnIn = g_warnPending ? 180 : -1;
+    }
+
+    // The level only starts after OK on the tools warning (someone else's level with tools on).
+    void startGame() {
+        if (g_warnPending) {
+            g_warnPending = false;
+            g_warnIn = -1;
+            auto tools = kt::safe::toolsOnList();
+            if (!tools.empty()) {
+                Ref<PlayLayer> self = this;
+                createQuickPopup("Warning", cheatWarningText(tools), "OK", nullptr, [self](FLAlertLayer*, bool) {
+                    if (PlayLayer::get() == self.data()) self->startGame();     // OK: now the level starts
+                });
+                return;
+            }
+        }
+        PlayLayer::startGame();
     }
 
     void onQuit() {
@@ -178,7 +206,11 @@ class $modify(KtPlayLayer, PlayLayer) {
         if (g_ready != this) return;        // level still loading / already left: touch nothing
         kt::safe::check(this);
         if (g_fastForward) return;          // counting burst: drawn once afterwards
-        if (g_warnIn > 0 && --g_warnIn == 0) cheatWarning(this);
+        // fallback: the level started without passing through startGame (another mod?) - warn with a pause
+        if (g_warnIn > 0 && --g_warnIn == 0 && g_warnPending) {
+            g_warnPending = false;
+            cheatWarning(this);
+        }
         kt::layout::refresh(this);          // layout mode switched in the menu: applied right away
         // pathfinder first: it borrows level objects for its preview and puts them back, so the hitboxes /
         // hitborders are drawn from the restored level
@@ -210,7 +242,7 @@ class $modify(KtPlayLayer, PlayLayer) {
             return;
         }
         // Auto Safe Mode, second guard: a death in an attempt that used tools never changes your best
-        if (kt::safe::tainted() && m_level) {
+        if (kt::safe::blockSaves() && m_level) {
             auto normal = m_level->m_normalPercent;
             auto newNormal = m_level->m_newNormalPercent2;
             PlayLayer::destroyPlayer(player, obj);
@@ -303,8 +335,16 @@ class $modify(KtBaseLayer, GJBaseGameLayer) {
     // GD rounds the time of every update to whole ticks (and keeps the rest for later). The counter's decimal
     // runs need steps of an exact length, so while they run this returns exactly the asked time.
     double getModifiedDelta(float dt) {
-        if (g_forcedDelta > 0.0) return g_forcedDelta;
-        return GJBaseGameLayer::getModifiedDelta(dt);
+        if (g_forcedDelta > 0.0) return g_forcedDelta * (g_deltaScale > 0.0 ? g_deltaScale : 1.0);
+        double r = GJBaseGameLayer::getModifiedDelta(dt);
+        // learn what the game returns per second of real time (normal play, not while forcing)
+        if (dt > 0.0005f && dt < 0.25f && r > 0.0) {
+            g_sumR += r;
+            g_sumDt += dt;
+            if (g_sumDt > 0.3) g_deltaScale = g_sumR / g_sumDt;
+            if (g_sumDt > 20.0) { g_sumR *= 0.5; g_sumDt *= 0.5; }
+        }
+        return r;
     }
 
     void processCommands(float dt, bool isHalfTick, bool isLastTick) {
@@ -358,9 +398,16 @@ class $modify(KtBaseLayer, GJBaseGameLayer) {
                 auto plan = kt::counter::planStep(this);
                 double tick = kt::counter::tickSeconds();
                 if (plan.kind == kt::counter::StepPlan::Ticks) {
+                    int before = g_steps;
                     g_forcedDelta = plan.ticks * tick;
                     GJBaseGameLayer::update(static_cast<float>(g_forcedDelta));
                     g_forcedDelta = 0.0;
+                    if (g_steps == before) {
+                        // the game does not run steps of a given length: no decimals, but keep counting
+                        // (before, this ended the whole count with "the game ran no physics steps")
+                        kt::counter::refineUnsupported(g_deltaScale);
+                        GJBaseGameLayer::update(dt);
+                    }
                 } else if (plan.kind == kt::counter::StepPlan::Split) {
                     auto p1 = this->m_player1;
                     float x0 = p1 ? p1->getPositionX() : 0.f;
@@ -420,6 +467,26 @@ class $modify(KtBaseLayer, GJBaseGameLayer) {
         float step = 0.f;
         int n = kt::speed::planSteps(dt, step);
         for (int i = 0; i < n; ++i) GJBaseGameLayer::update(step);
+    }
+};
+
+// Auto Safe Mode at the source: an attempt that used a tool can not save a percentage (normal or practice),
+// can not count as completed and gives no rewards - whatever path in the game tries to save it.
+class $modify(KtLevel, GJGameLevel) {
+    void savePercentage(int percent, bool isPracticeMode, int clicks, int attempts, bool isChkValid) {
+        if (kt::safe::blockSaves()) return;
+        GJGameLevel::savePercentage(percent, isPracticeMode, clicks, attempts, isChkValid);
+    }
+};
+
+class $modify(KtStats, GameStatsManager) {
+    void completedLevel(GJGameLevel* level) {
+        if (kt::safe::blockSaves()) return;
+        GameStatsManager::completedLevel(level);
+    }
+    int awardCurrencyForLevel(GJGameLevel* level) {
+        if (kt::safe::blockSaves()) return 0;
+        return GameStatsManager::awardCurrencyForLevel(level);
     }
 };
 

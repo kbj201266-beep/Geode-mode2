@@ -42,6 +42,7 @@ namespace autoclick {
 // Safe mode: an attempt in which any tool was used (noclip, speedhack, TPS, hitboxes, trail, hitborders,
 // pathfinder, layout mode, bot playback, counter) is never saved - no new best, no completion.
 namespace safe {
+    bool blockSaves();         // Auto Safe Mode: this attempt used a tool, nothing may be saved
     void onAttemptStart(PlayLayer*, bool newLevel);   // level entered / restarted / respawned
     void check(PlayLayer*);                           // every frame and before a completion
     bool tainted();                                   // this attempt will not be saved
@@ -186,6 +187,7 @@ namespace counter {
     void splitInject(GJBaseGameLayer* l);
     void splitDone(GJBaseGameLayer* l, StepPlan const& p, int stepsA, int stepsB, float xA0, float xA1);
     double tickSeconds();        // length of one tick at the counting TPS
+    void refineUnsupported(double scale);   // exact-length steps do not run: decimals off for this count
     int tickOf(GJBaseGameLayer* l);   // current physics tick (GD's progress counter goes up 2 per tick)
     void openSoundsFolder();     // your own window sounds: 1.wav .. 9.wav, one per group (.ogg / .mp3 work too)
     void playCue(int window);    // the sound of one window group (0-1, 2, 3, 4, 5-6, 7-8, 9-12, 13-16, 17+)

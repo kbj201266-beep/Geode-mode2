@@ -1,9 +1,10 @@
 // Hitboxes, hitbox trail, and Hitborders (NaN style "accurate gaps").
 //
-// Hitboxes and trail look like QOLMod's (own code, built from how QOLMod describes / draws them): thin 0.35
-// outlines, hazards red, blocks blue, breakable / passable cyan, orbs / pads / portals green, the player red with a
-// blue inner box (rotated box dark red), a trail of 480 ticks with presses green / releases cyan, darker with age.
-// They are also drawn in the level editor, while building and in the playtest.
+// Hitboxes and trail LOOK like QOLMod's - written here from scratch, no QOLMod code is used (its author does
+// not allow that). Thin 0.35 outlines drawn inside the box, hazards red, blocks blue, breakable / passable cyan,
+// orbs / pads / portals / coins green, decoration-flagged objects none. The player red with a blue inner box
+// (rotated box dark red, mini size followed), a trail of 480 ticks: outer boxes first, inner boxes on top, presses
+// green / releases cyan, older boxes darker. Also drawn in the level editor (building and playtest).
 //
 // Hitborders: every object is grown by the player's size, so only the player's CENTER (yellow dot) matters:
 //   red   = hazards grown by half the outer player box + solids grown by half the inner box  -> center in red = death
@@ -41,20 +42,25 @@ namespace {
     // collision blocks and other special objects have no hitbox drawn.
     enum class Kind { Skip, Hazard, Solid, Special, Passable };
     Kind kindOf(GameObject* o) {
-        if (o->m_isTrigger) return Kind::Skip;
-        switch (o->m_objectType) {
-            case GameObjectType::Hazard:
-            case GameObjectType::AnimatedHazard: return Kind::Hazard;
-            case GameObjectType::Breakable: return Kind::Passable;
+        // decoration-flagged objects and triggers have no hitbox
+        if (o->m_isTrigger || o->m_isDecoration || o->m_isDecoration2) return Kind::Skip;
+        auto t = o->m_objectType;
+        if (t == GameObjectType::Hazard || t == GameObjectType::AnimatedHazard) return Kind::Hazard;
+        if (t == GameObjectType::Breakable || o->m_isPassable) return Kind::Passable;
+        switch (t) {
             case GameObjectType::Solid:
-            case GameObjectType::Slope: return o->m_isPassable ? Kind::Passable : Kind::Solid;
+            case GameObjectType::Slope: return Kind::Solid;
             case GameObjectType::Decoration:
             case GameObjectType::EnterEffectObject:
             case GameObjectType::CollisionObject:
             case GameObjectType::Special: return Kind::Skip;
-            default: return Kind::Special;
+            default: return Kind::Special;     // portals, pads, orbs, rings, speed changers, coins
         }
     }
+
+    // the player's real boxes: the outer one follows the vehicle size (mini), the inner one is 30%
+    CCRect playerOuter(PlayerObject* p) { return p->getObjectRect(p->m_vehicleSize, p->m_vehicleSize); }
+    CCRect playerInner(PlayerObject* p) { return p->getObjectRect(0.3f, 0.3f); }
 
     // ---- object cache: only hitbox objects, sorted by x ----
     GJBaseGameLayer* g_owner = nullptr;
@@ -158,6 +164,12 @@ namespace {
     std::vector<CCPoint> corners(CCRect const& r) {
         return {{r.getMinX(), r.getMinY()}, {r.getMaxX(), r.getMinY()}, {r.getMaxX(), r.getMaxY()}, {r.getMinX(), r.getMaxY()}};
     }
+    // the outline drawn INSIDE the box (not half outside), so the drawn box is exactly the hitbox
+    std::vector<CCPoint> cornersIn(CCRect const& r, float w) {
+        float ix = std::min(w, r.size.width / 4.f), iy = std::min(w, r.size.height / 4.f);
+        return corners({r.origin.x + ix, r.origin.y + iy, r.size.width - 2 * ix, r.size.height - 2 * iy});
+    }
+    float lineW() { return std::clamp(Cfg::get().hitLine, 0.05f, 4.f); }
 
     CCRect innerOf(CCRect const& outer) {
         float w = outer.size.width * kInner, h = outer.size.height * kInner;
@@ -431,8 +443,8 @@ namespace {
     }
 
     void drawHitborders(CCDrawNode* n, PlayLayer* pl) {
-        auto outer = pl->m_player1->getObjectRect();
-        auto inner = innerOf(outer);
+        auto outer = playerOuter(pl->m_player1);      // follows mini size
+        auto inner = playerInner(pl->m_player1);
         float ox = outer.size.width / 2, oy = outer.size.height / 2;
         float ix = inner.size.width / 2, iy = inner.size.height / 2;
 
@@ -539,7 +551,7 @@ namespace {
             auto& c = o->m_orientedBox->m_corners;   // std::array<CCPoint, 4> in 2.2091
             poly(n, std::vector<CCPoint>(c.begin(), c.end()), col, false, alpha);
         } else {
-            poly(n, corners(o->getObjectRect()), col, false, alpha);
+            poly(n, cornersIn(o->getObjectRect(), lineW()), col, false, alpha);
         }
     }
 
@@ -551,38 +563,44 @@ namespace {
             auto& c = p->m_orientedBox->m_corners;
             poly(n, std::vector<CCPoint>(c.begin(), c.end()), kPlayerRotCol, false, alpha);
         }
-        auto outer = p->getObjectRect();
-        poly(n, corners(outer), kPlayerCol, false, alpha);
-        poly(n, corners(innerOf(outer)), kSolidCol, false, alpha);
+        poly(n, cornersIn(playerOuter(p), lineW()), kPlayerCol, false, alpha);
+        poly(n, cornersIn(playerInner(p), lineW()), kSolidCol, false, alpha);
     }
 
     // Trail = the real hitbox of every physics tick (one box per tick, not per drawn frame), like QOLMod:
-    // box red, inner box blue, the tick of a press green, of a release cyan, older boxes darker.
+    // first all outer boxes (red; the tick of a press green, of a release cyan), then all inner boxes (blue) on
+    // top. Older boxes get darker: up to 0.75 is taken off each color channel for the oldest of a full trail.
     void drawTrail(CCDrawNode* n, std::deque<TrailBox> const& t) {
         if (t.empty()) return;
-        ccColor4F none{0.f, 0.f, 0.f, 0.f};
-        float a = std::clamp(Cfg::get().trailAlpha, 0.05f, 1.f);     // "Trail opacity" slider
-        float bw = std::clamp(Cfg::get().hitLine, 0.05f, 4.f);
+        auto& cfg = Cfg::get();
+        float a = std::clamp(cfg.trailAlpha, 0.05f, 1.f);            // "Trail opacity" slider
+        float fillA = cfg.hitboxFill ? std::clamp(cfg.boxFillAlpha, 0.f, 1.f) * a : 0.f;
+        float bw = lineW();
+        float step = 0.75f / static_cast<float>(std::clamp(cfg.trailTicks, 10, 5000));
         size_t n0 = t.size();
+        auto shade = [&](ccColor3B c, size_t i, float alpha) {
+            float d = static_cast<float>(n0 - i) * step;             // oldest darkest, newest almost unchanged
+            return ccColor4F{std::max(0.f, c.r / 255.f - d), std::max(0.f, c.g / 255.f - d),
+                             std::max(0.f, c.b / 255.f - d), alpha};
+        };
         size_t i = 0;
         for (auto const& b : t) {
-            float age = n0 > 1 ? static_cast<float>(i) / static_cast<float>(n0 - 1) : 1.f;
-            float k = 0.35f + 0.65f * age;                              // darken by age (newest = full color)
             ccColor3B oc = b.click == 1 ? ccColor3B{0, 255, 0} : b.click == 2 ? ccColor3B{0, 255, 255} : kPlayerCol;
-            ccColor4F outerC{oc.r / 255.f * k, oc.g / 255.f * k, oc.b / 255.f * k, a};
-            ccColor4F innerC{0.f, 0.f, k, a};
-            auto o = corners(b.outer);
-            n->drawPolygon(o.data(), 4, none, bw, outerC);
-            auto in = corners(b.inner);
-            n->drawPolygon(in.data(), 4, none, bw, innerC);
+            auto o = cornersIn(b.outer, bw);
+            n->drawPolygon(o.data(), 4, shade(oc, i, fillA), bw, shade(oc, i, a));
+            ++i;
+        }
+        i = 0;
+        for (auto const& b : t) {
+            auto in = cornersIn(b.inner, bw);
+            n->drawPolygon(in.data(), 4, shade(kSolidCol, i, fillA), bw, shade(kSolidCol, i, a));
             ++i;
         }
     }
 
     void push(std::deque<TrailBox>& t, PlayerObject* p, uint8_t& click) {
         if (!p) return;
-        auto outer = p->getObjectRect();
-        t.push_back({outer, innerOf(outer), click});
+        t.push_back({playerOuter(p), playerInner(p), click});
         click = 0;
         // "Trail length (ticks)": how many ticks are kept (480 = 2 s at 240 TPS, like QOLMod)
         while (static_cast<int>(t.size()) > std::clamp(Cfg::get().trailTicks, 10, 5000)) t.pop_front();

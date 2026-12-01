@@ -1,4 +1,58 @@
 #include "Config.hpp"
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+
+namespace {
+    // bands are saved as text: "v1" and then one line per band "lo|hi|color|sound|on|name"
+    std::string writeBands(std::vector<Band> const& bands) {
+        std::string out = "v1";
+        char buf[96];
+        for (auto& b : bands) {
+            std::snprintf(buf, sizeof buf, "\n%g|%g|%d|%d|%d|", b.lo, b.hi, b.color, b.sound, b.on ? 1 : 0);
+            out += buf;
+            for (char ch : b.name) if (ch != '\n' && ch != '\r' && ch != '|') out += ch;
+        }
+        return out;
+    }
+
+    std::vector<Band> readBands(std::string const& text) {
+        std::vector<Band> out;
+        size_t pos = text.find('\n');
+        while (pos != std::string::npos && pos < text.size()) {
+            size_t end = text.find('\n', pos + 1);
+            std::string line = text.substr(pos + 1, end == std::string::npos ? std::string::npos : end - pos - 1);
+            pos = end;
+            // five numbers, then the name (the rest of the line)
+            std::vector<std::string> parts;
+            size_t start = 0;
+            for (int i = 0; i < 5; ++i) {
+                size_t bar = line.find('|', start);
+                if (bar == std::string::npos) break;
+                parts.push_back(line.substr(start, bar - start));
+                start = bar + 1;
+            }
+            if (parts.size() < 5) continue;
+            Band b;
+            b.lo = std::strtof(parts[0].c_str(), nullptr);
+            b.hi = std::strtof(parts[1].c_str(), nullptr);
+            b.color = std::atoi(parts[2].c_str()) & 0xFFFFFF;
+            b.sound = std::clamp(std::atoi(parts[3].c_str()), 0, 9);
+            b.on = std::atoi(parts[4].c_str()) != 0;
+            b.name = line.substr(start);
+            out.push_back(b);
+        }
+        return out;
+    }
+}
+
+std::string Band::label() const {
+    if (!name.empty()) return name;
+    char b[48];
+    if (hi > lo) std::snprintf(b, sizeof b, "%g-%g", lo, hi);
+    else std::snprintf(b, sizeof b, "%g", lo);
+    return b;
+}
 
 Cfg& Cfg::get() {
     static Cfg c;
@@ -16,7 +70,20 @@ void Cfg::load() {
     KT_BOOLS(X)
     KT_FLOATS(X)
     KT_INTS(X)
+    KT_STRINGS(X)
 #undef X
+    auto text = m->getSavedValue<std::string>("bands", "");
+    if (text.rfind("v1", 0) == 0) {
+        bands = readBands(text);
+    } else {
+        // first start with bands: the old 9 window groups, with the colors you had picked for them
+        bands = defaultBands();
+        int const* old[9] = {&cbf1, &cbf2, &cbf3, &cbf4, &cbf5, &cbf6, &cbf7, &cbf8, &cbf9};
+        for (size_t i = 0; i < bands.size() && i < 9; ++i) bands[i].color = *old[i] & 0xFFFFFF;
+    }
+    decFrames = std::clamp(decFrames, 0, 2);
+    decMs = std::clamp(decMs, 0, 2);
+    decHz = std::clamp(decHz, 0, 2);
 }
 
 void Cfg::save() const {
@@ -25,8 +92,98 @@ void Cfg::save() const {
     KT_BOOLS(X)
     KT_FLOATS(X)
     KT_INTS(X)
+    KT_STRINGS(X)
 #undef X
+    m->setSavedValue<std::string>("bands", writeBands(bands));
     // Write to disk now. Otherwise settings only reach the disk when the game closes normally - on a phone the
     // game is usually swiped away, so changes (like TPS back to 240) were lost and the old value came back.
     (void)m->saveData();
+}
+
+// The window groups of NaN's CBF counter as the starting band list: 0-1, 1-2, 2-3, 3-4, 4-5, 5-6, 6-8, 8-10, 10+
+// frames, sounds 1..9.
+std::vector<Band> Cfg::defaultBands() {
+    struct D {
+        float lo, hi;
+        int color;
+        char const* name;
+    };
+    static const D d[] = {{0.f, 1.f, 0xF34D86, "0-1"},  {1.f, 2.f, 0xF34F53, "1-2"},   {2.f, 3.f, 0xEFAF5F, "2-3"},
+                          {3.f, 4.f, 0xF4F789, "3-4"},  {4.f, 5.f, 0x96F198, "4-5"},   {5.f, 6.f, 0x93F4F3, "5-6"},
+                          {6.f, 8.f, 0x79B6F3, "6-8"},  {8.f, 10.f, 0x7872F3, "8-10"}, {10.f, 100000.f, 0xB072F3, "10+"}};
+    std::vector<Band> v;
+    int sound = 1;
+    for (auto& x : d) {
+        Band b;
+        b.lo = x.lo;
+        b.hi = x.hi;
+        b.color = x.color;
+        b.sound = sound++;
+        b.name = x.name;
+        v.push_back(b);
+    }
+    return v;
+}
+
+void Cfg::resetBands() { bands = defaultBands(); }
+
+void Cfg::sortBands() {
+    std::stable_sort(bands.begin(), bands.end(), [](Band const& a, Band const& b) { return a.lo < b.lo; });
+}
+
+int Cfg::bandOf(float frames) const {
+    for (size_t i = 0; i < bands.size(); ++i) {
+        if (bands[i].on && bands[i].contains(frames)) return static_cast<int>(i);
+    }
+    return -1;
+}
+
+std::string* Cfg::multiLabelRef(int n) {
+    switch (n) {
+        case 2: return &multi2;
+        case 3: return &multi3;
+        case 4: return &multi4;
+        case 5: return &multi5;
+        case 6: return &multi6;
+        case 7: return &multi7;
+        case 8: return &multi8;
+        case 9: return &multi9;
+        case 10: return &multi10;
+        default: return nullptr;
+    }
+}
+
+std::string Cfg::multiLabel(int n) const {
+    if (n > 10) n = 10;
+    auto p = const_cast<Cfg*>(this)->multiLabelRef(n);
+    return p ? *p : std::string();
+}
+
+std::string Cfg::num(float v, int decimals) {
+    char b[32];
+    std::snprintf(b, sizeof b, "%.*f", std::clamp(decimals, 0, 2), v);
+    return b;
+}
+
+long long Cfg::displayKey() const {
+    unsigned long long k = 1469598103ULL;     // unsigned: the hash may wrap around
+    auto mix = [&k](long long v) { k = k * 1099511ULL + static_cast<unsigned long long>(v) + 7ULL; };
+    for (auto& b : bands) {
+        mix(static_cast<long long>(b.lo * 1000.f));
+        mix(static_cast<long long>(b.hi * 1000.f));
+        mix(b.color);
+        mix(b.sound);
+        mix(b.on ? 1 : 2);
+        for (char ch : b.name) mix(ch);
+    }
+    mix(decFrames);
+    mix(decMs);
+    mix(decHz);
+    mix(frameTps);
+    mix(tpsBypass ? static_cast<long long>(tps) : 240);
+    mix(multiOn ? 1 : 2);
+    mix(multiGap);
+    for (int n = 2; n <= 10; ++n)
+        for (char ch : multiLabel(n)) mix(ch);
+    return static_cast<long long>(k & 0x7FFFFFFFFFFFFFFFULL);
 }

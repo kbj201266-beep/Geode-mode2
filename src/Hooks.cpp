@@ -19,6 +19,8 @@
 #include <Geode/modify/EffectGameObject.hpp>
 #include <Geode/modify/GradientTriggerObject.hpp>
 #include <Geode/modify/GameObject.hpp>
+#include <Geode/modify/GameManager.hpp>
+#include <Geode/modify/EditorUI.hpp>
 
 #include <chrono>
 #include <optional>
@@ -385,8 +387,11 @@ class $modify(KtBaseLayer, GJBaseGameLayer) {
     void handleButton(bool down, int button, bool isPlayer1) {
         // CPS (top right): only YOUR clicks - not the bot, the autoclicker or the counter's test runs. Counted
         // before the counter may swallow the click, so it also shows while the bot plays.
-        if (button == 1 && ktIsLevel() && !kt::counter::injecting() && !kt::autoclick::injecting())
-            kt::hud::onUserButton(down, isPlayer1);
+        bool mine = !kt::counter::injecting() && !kt::autoclick::injecting();
+        // the toolkit menu is open: your presses go to the menu, never to the level / editor behind it
+        // (releases still go through, so a button held while opening the menu is never stuck)
+        if (down && mine && kt::ui::isOpen()) return;
+        if (button == 1 && ktIsLevel() && mine) kt::hud::onUserButton(down, isPlayer1);
         if (!kt::counter::filterInput(down, button, isPlayer1)) return;
         kt::counter::onInput(this, down, button, isPlayer1);
         GJBaseGameLayer::handleButton(down, button, isPlayer1);
@@ -553,6 +558,29 @@ class $modify(KtGradientObject, GradientTriggerObject) {
     void triggerObject(GJBaseGameLayer* layer, int uniqueID, std::vector<int> const* remapKeys) {
         if (kt::layout::blockTrigger(this)) return;
         GradientTriggerObject::triggerObject(layer, uniqueID, remapKeys);
+    }
+};
+
+// The toolkit menu is open over the editor: the mouse wheel scrolls the menu only, the editor's map behind it
+// stays where it is.
+class $modify(KtEditorUI, EditorUI) {
+    bool scrollWheel(float y, float x) {
+        if (kt::ui::isOpen()) return true;
+        return EditorUI::scrollWheel(y, x);
+    }
+};
+
+// Unlock all icons + colors (Cheats tab): every icon, color, trail, death effect and ship fire counts as unlocked
+// while the switch is on - only on this device, nothing is sent anywhere. Switched off, the game's own unlocks
+// count again.
+class $modify(KtGameManager, GameManager) {
+    bool isIconUnlocked(int id, IconType type) {
+        if (Cfg::get().unlockIcons) return true;
+        return GameManager::isIconUnlocked(id, type);
+    }
+    bool isColorUnlocked(int id, UnlockType type) {
+        if (Cfg::get().unlockIcons) return true;
+        return GameManager::isColorUnlocked(id, type);
     }
 };
 

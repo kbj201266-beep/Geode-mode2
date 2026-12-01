@@ -99,6 +99,7 @@ namespace {
         std::vector<Click> clicks;
         std::vector<Result> results;
         std::vector<Cue> cues;               // finished windows in frame order (live display)
+        int multiGapUsed = -1;               // the multi-press gap the cues were marked with
         size_t cueCursor = 0;                // cues already reached in this attempt
         int lastCue = -1;
         std::vector<int> downToClick;        // macro index -> click index (-1 = not a click press)
@@ -142,6 +143,7 @@ namespace {
         bool restartAfter = false;           // put the player back at the level start on the next frame
         bool quietRestart = false;           // that restart ends a count: it is not one of your attempts
         bool cardHold = false;               // the title card after a count is on screen: the level waits
+        bool musicAfterCard = false;         // the music was stopped for the card: start it with the level
         bool ownReset = false;               // a reset done by the counter itself is running right now
         int stepFrame = 0;                   // frame number of the physics step being processed right now
         bool inStep = false;                 // inside a physics step right now (between beforeStep and afterStep)
@@ -363,6 +365,31 @@ namespace {
         }
     }
 
+    // Multi-press ("dongta"): presses on the same frame - or at most "Same-press gap" frames apart - form one
+    // group (two players pressing together, ...). Every press of a group of 2..10 gets the group's size, so the
+    // overlay can show the label set for it ("2x", "3x" ...). All presses of the replay count, also the ones whose
+    // window is not shown.
+    void markMulti(std::vector<Cue>& v) {
+        int gap = std::clamp(Cfg::get().multiGap, 0, 24);
+        std::vector<int> fr;
+        for (auto& in : s.macro) if (in.down) fr.push_back(in.frame);
+        std::sort(fr.begin(), fr.end());
+        std::map<int, int> groupSize;
+        for (size_t i = 0; i < fr.size();) {
+            size_t j = i;
+            while (j + 1 < fr.size() && fr[j + 1] - fr[i] <= gap) ++j;
+            int n = static_cast<int>(j - i + 1);
+            for (size_t k = i; k <= j; ++k) groupSize[fr[k]] = n;
+            i = j + 1;
+        }
+        for (auto& c : v) {
+            c.multi = 0;
+            if (c.release) continue;
+            auto it = groupSize.find(c.frame);
+            if (it != groupSize.end() && it->second >= 2) c.multi = it->second;
+        }
+    }
+
     // every counted press and release, in counting order (press of click 0, its release, press of click 1 ...)
     std::vector<Cue> collectCues() {
         std::vector<Cue> out;
@@ -378,11 +405,13 @@ namespace {
                 out.push_back({r.relFrame, r.relWindow(), true, i < s.relPos.size() ? s.relPos[i] : CCPoint(kNoPos, kNoPos),
                                r.exactRelWindow(), edge(r.relEarly, r.relEarlyFrac), edge(r.relLate, r.relLateFrac)});
         }
+        markMulti(out);
         return out;
     }
 
     void buildCues() {
         s.cues = collectCues();
+        s.multiGapUsed = std::clamp(Cfg::get().multiGap, 0, 24);
         std::stable_sort(s.cues.begin(), s.cues.end(), [](Cue const& a, Cue const& b) { return a.frame < b.frame; });
         s.cueCursor = 0;
         s.lastCue = -1;
@@ -1007,9 +1036,15 @@ namespace {
         s.msg = "Done - Playback on";
         log::info("[counter] counting done: Playback switched on");
         FMODAudioEngine::sharedEngine()->playEffect(std::string("ding_9.wav"_spr), 1.f, 1.f, 1.f);
-        // the title card (level name + colored legend) comes first; the level only starts when it is over
+        // the title card (level name, creator + colored legend) comes first; the level only starts when it is
+        // over. No song under the card: the music stops now and starts with the level after the card.
         s.cardHold = true;
-        if (!view::showTitleCard(PlayLayer::get())) s.cardHold = false;
+        if (!view::showTitleCard(PlayLayer::get())) {
+            s.cardHold = false;
+        } else {
+            FMODAudioEngine::sharedEngine()->stopAllMusic(true);
+            s.musicAfterCard = true;
+        }
     }
 
     void scheduleNext() {
@@ -1181,6 +1216,7 @@ void onLevelEnter(PlayLayer* pl) {
     s.restartAfter = false;      // a fresh level is already at the start
     s.quietRestart = s.ownReset = false;
     s.cardHold = false;
+    s.musicAfterCard = false;
     g_lastProg = -1;
     s.armed = s.recording = false;
     if (s.mode == Mode::Record) {  // Record chosen before entering: start recording from this level's start
@@ -1205,6 +1241,7 @@ void onLevelExit() {
     if (active()) stop("Stopped");
     s.restartAfter = false;
     s.cardHold = false;
+    s.musicAfterCard = false;
     finishRecording();           // quitting the level saves what was recorded so far
     s.armed = s.recording = false;
     releaseCps();
@@ -1578,6 +1615,11 @@ void update(PlayLayer* pl) {
         pl->resetLevelFromStart();
         s.ownReset = false;
         g_forceArm = false;
+        // the song was stopped while the title card was up: it starts with the level now
+        if (s.musicAfterCard) {
+            s.musicAfterCard = false;
+            pl->startMusic();
+        }
         return;
     }
     if (!active()) return;
@@ -1832,7 +1874,16 @@ std::string infoText() {
 }
 
 std::vector<Result> const& results() { return s.results; }
-std::vector<Cue> const& cues() { return s.cues; }
+std::vector<Cue> const& cues() {
+    // the multi-press gap was changed in the settings: the groups are marked again
+    int gap = std::clamp(Cfg::get().multiGap, 0, 24);
+    if (gap != s.multiGapUsed) {
+        s.multiGapUsed = gap;
+        markMulti(s.cues);
+        ++s.version;
+    }
+    return s.cues;
+}
 std::vector<Cue> countedCues() { return collectCues(); }
 size_t cueCursor() { return s.cueCursor; }
 int lastCue() { return s.lastCue; }
@@ -1875,8 +1926,10 @@ std::string newReplay(std::string const& rawName) {
     (void)utils::file::writeString(replayPath(name), encode());
     Mod::get()->setSavedValue<std::string>("replayName", name);
     refreshList();
+    // the new replay is selected right away (before, the list kept the old one selected)
+    for (int i = 0; i < static_cast<int>(s.names.size()); ++i) if (s.names[i] == name) s.sel = i;
     s.msg = "Created " + name;
-    return "Created \"" + name + "\"";
+    return "Created \"" + name + "\" - selected";
 }
 
 std::string saveReplay() {
@@ -1911,9 +1964,9 @@ void openReplaysFolder() {
 }
 
 // ---------- window sounds ----------
-// The sound follows the same groups as the colors: 0-1, 2, 3, 4, 5-6, 7-8, 9-12, 13-16, 17+ frames.
+// Every band has a sound number 1..9 (set in the band list, 0 = silent).
 // Built in: resources/sfx/cue_1.wav .. cue_9.wav (made by tools/gen_cues.ps1 to sound like the reference).
-// Your own sounds: 1.wav .. 9.wav (or .ogg / .mp3) in <save dir>/sounds replace them, one per group.
+// Your own sounds: 1.wav .. 9.wav (or .ogg / .mp3) in <save dir>/sounds replace them.
 namespace {
     asp::fs::Path soundsDir() {
         auto d = Mod::get()->getSaveDir();
@@ -1949,24 +2002,24 @@ void openSoundsFolder() {
     (void)utils::file::openFolder(soundsDir());
 }
 
-void playCue(int window, float exact) {
-    // 0 = 0-1f (thunk), 1 = 1-2f, 2 = 2-3f, 3 = 3-4f, 4 = 4-5f, 5.. = 5-6f, 6-8f, 8-10f, 10+f (dings, higher)
-    int group = Cfg::windowGroup(window, exact);
-    // 1) your own file for exactly this group (1.wav .. 9.wav) plays as it is
-    std::string path = customSound(group + 1);
-    float pitch = 1.f;
-    // 2) only your 4.wav for the bigger groups: it is raised like the reference (5-6 = +1 semitone, 7+ = +2)
-    if (path.empty() && group > 3) {
-        path = customSound(4);
-        if (!path.empty()) pitch = std::pow(2.f, (group == 4 ? 1 : 2) / 12.f);
-    }
-    // 3) the built-in sounds, one per group, made to sound like the reference video:
-    //    0-1 a low "thunk", 1-2 / 2-3 / 3-4 / 4-5 / 5+ a bell ding at -6 / -1 / 0 / +1 / +2 semitones
+// Sound n (1..9): your own n.wav (or .ogg / .mp3) in the sounds folder, else the built-in cue_n.wav
+// (1 a low "thunk", 2..9 bell dings, higher and higher).
+void previewSound(int n) {
+    if (n < 1 || n > 9) return;
+    std::string path = customSound(n);
     if (path.empty()) {
-        auto name = "cue_" + std::to_string(group + 1) + ".wav";
+        auto name = "cue_" + std::to_string(n) + ".wav";
         path = std::string(Mod::get()->expandSpriteName(name.c_str()));
     }
-    FMODAudioEngine::sharedEngine()->playEffect(path, pitch, 1.f, 1.f);
+    FMODAudioEngine::sharedEngine()->playEffect(path, 1.f, 1.f, 1.f);
+}
+
+// The sound of the window's band (its "Sound" in the band list; none = silent, no band = silent).
+void playCue(int window, float exact) {
+    auto& c = Cfg::get();
+    int band = c.bandFor(window, exact);
+    if (band < 0) return;
+    previewSound(c.bands[band].sound);
 }
 
 } // namespace kt::counter

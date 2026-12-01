@@ -69,9 +69,30 @@ namespace {
         return Kind::Skip;
     }
 
-    // the player's real boxes: the outer one follows the vehicle size (mini), the inner one is 30%
-    CCRect playerOuter(PlayerObject* p) { return p->getObjectRect(p->m_vehicleSize, p->m_vehicleSize); }
-    CCRect playerInner(PlayerObject* p) { return p->getObjectRect(0.3f, 0.3f); }
+    // The player's real boxes. The outer one is exactly the box the game itself tests for collisions
+    // (getObjectRect(): mini size, wave and every other mode included - before, the box was scaled by the
+    // vehicle size once more, so a mini player's box came out too small). The inner one is 30% of it, centered.
+    CCRect playerOuter(PlayerObject* p) { return p->getObjectRect(); }
+    CCRect playerInner(PlayerObject* p) {
+        CCRect o = playerOuter(p);
+        float w = o.size.width * kInner, h = o.size.height * kInner;
+        return {o.getMidX() - w / 2, o.getMidY() - h / 2, w, h};
+    }
+
+    // ticks kept in the trail: "Trail length" is set for 240 TPS. At a higher TPS the trail gets one box per
+    // tick too (smoother), and keeps more of them, so it stays as long in time as at 240.
+    int trailLimit() {
+        auto& c = Cfg::get();
+        float k = std::max(1.f, c.currentTps() / 240.f);
+        return std::clamp(static_cast<int>(std::lround(static_cast<float>(c.trailTicks) * k)), 10, 4000);
+    }
+
+    // a trail box that can really be the player's box (no stale, empty or stretched box ever gets in)
+    bool sanePlayerBox(CCRect const& r) {
+        float v[4] = {r.origin.x, r.origin.y, r.size.width, r.size.height};
+        for (float f : v) if (!std::isfinite(f)) return false;
+        return r.size.width > 0.5f && r.size.height > 0.5f && r.size.width < 120.f && r.size.height < 120.f;
+    }
 
     // ---- object cache: only hitbox objects, sorted by x ----
     GJBaseGameLayer* g_owner = nullptr;
@@ -444,7 +465,8 @@ namespace {
     void pushCenter(std::deque<CCPoint>& t, PlayerObject* p) {
         if (!p) return;
         t.push_back(p->getPosition());
-        while (static_cast<int>(t.size()) > std::clamp(Cfg::get().trailTicks, 10, 5000)) t.pop_front();
+        int limit = trailLimit();
+        while (static_cast<int>(t.size()) > limit) t.pop_front();
     }
 
     void drawCenter(CCDrawNode* n, std::deque<CCPoint> const& t, PlayerObject* p) {
@@ -590,7 +612,7 @@ namespace {
         float a = std::clamp(cfg.trailAlpha, 0.05f, 1.f);            // "Trail opacity" slider
         float fillA = cfg.hitboxFill ? std::clamp(cfg.boxFillAlpha, 0.f, 1.f) * a : 0.f;
         float bw = lineW();
-        float step = 0.75f / static_cast<float>(std::clamp(cfg.trailTicks, 10, 5000));
+        float step = 0.75f / static_cast<float>(trailLimit());
         size_t n0 = t.size();
         auto shade = [&](ccColor3B c, size_t i, float alpha) {
             float d = static_cast<float>(n0 - i) * step;             // oldest darkest, newest almost unchanged
@@ -613,11 +635,26 @@ namespace {
     }
 
     void push(std::deque<TrailBox>& t, PlayerObject* p, uint8_t& click) {
-        if (!p) return;
-        t.push_back({playerOuter(p), playerInner(p), click});
+        if (!p || p->m_isDead) return;          // a dead player has no hitbox
+        auto outer = playerOuter(p);
+        if (!sanePlayerBox(outer)) return;
+        t.push_back({outer, playerInner(p), click});
         click = 0;
         // "Trail length (ticks)": how many ticks are kept (480 = 2 s at 240 TPS, like QOLMod)
-        while (static_cast<int>(t.size()) > std::clamp(Cfg::get().trailTicks, 10, 5000)) t.pop_front();
+        int limit = trailLimit();
+        while (static_cast<int>(t.size()) > limit) t.pop_front();
+    }
+    // Switched on: the trail starts empty. Before, the boxes from the last time the trail was on were kept and
+    // showed up as a long block of boxes where it had been switched off (also while paused in the menu).
+    bool g_trailWasOn = false;
+    void syncTrailSwitch() {
+        bool on = Cfg::get().hitboxTrail;
+        if (on && !g_trailWasOn) {
+            g_trail1.clear();
+            g_trail2.clear();
+            g_pendingClick[0] = g_pendingClick[1] = 0;
+        }
+        g_trailWasOn = on;
     }
 }
 
@@ -632,6 +669,7 @@ void onTick(GJBaseGameLayer* pl) {
         if (dual) pushCenter(g_center2, pl->m_player2);
         else g_center2.clear();
     }
+    syncTrailSwitch();
     if (!c.hitboxTrail) return;
     push(g_trail1, pl->m_player1, g_pendingClick[0]);
     if (dual) push(g_trail2, pl->m_player2, g_pendingClick[1]);
@@ -677,6 +715,7 @@ static void drawAll(PlayLayer* pl, CCDrawNode* node, Cfg const& c);
 
 void update(PlayLayer* pl) {
     auto& c = Cfg::get();
+    syncTrailSwitch();          // switched on in the menu (game paused): no old boxes are drawn
     static bool s_drawn = false;
     if (!c.hitboxes && !c.playerHitbox && !c.hitboxTrail && !c.hitborders) {
         if (s_drawn && g_node) g_node->clear();     // nothing on: no work at all after the first clear
@@ -732,6 +771,7 @@ static void drawAll(PlayLayer* pl, CCDrawNode* node, Cfg const& c) {
 void updateEditor(LevelEditorLayer* ed) {
     auto& c = Cfg::get();
     if (!ed || !ed->m_objectLayer) return;
+    syncTrailSwitch();
     auto node = static_cast<CCDrawNode*>(ed->m_objectLayer->getChildByID(kNodeId));
     bool playing = ed->m_playbackMode != PlaybackMode::Not;
     bool any = c.hitboxes || c.playerHitbox || (playing && c.hitboxTrail);

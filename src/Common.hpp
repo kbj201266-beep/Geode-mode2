@@ -165,6 +165,8 @@ namespace counter {
         float exact = -1.f;      // window length with decimals (Decimal windows), -1 = whole frames only
         // how far the input could be early / late (frames, with decimals) - its window is early + late; -1 = unknown
         float earlyEdge = -1.f, lateEdge = -1.f;
+        // multi-press ("dongta"): how many presses happen on the same frame (within the gap) as this one; 0 = alone
+        int multi = 0;
     };
     struct TrialLine {
         std::vector<cocos2d::CCPoint> pts;   // path of one counting trial
@@ -245,8 +247,9 @@ namespace counter {
     double tickSeconds();        // length of one tick at the counting TPS
     void refineUnsupported(double scale);   // exact-length steps do not run: decimals off for this count
     int tickOf(GJBaseGameLayer* l);   // current physics tick (GD's progress counter goes up 2 per tick)
-    void openSoundsFolder();     // your own window sounds: 1.wav .. 9.wav, one per group (.ogg / .mp3 work too)
-    void playCue(int window, float exact = -1.f);   // the sound of one window group (0-1, 1-2, ... 10+)
+    void openSoundsFolder();     // your own window sounds: 1.wav .. 9.wav (.ogg / .mp3 work too)
+    void playCue(int window, float exact = -1.f);   // the sound of the window's band (see Cfg::bands)
+    void previewSound(int n);    // plays sound n (1..9) once - the sound button of the band list
 }
 
 namespace view {

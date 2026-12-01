@@ -8,8 +8,9 @@
 namespace kt {
 
 // Which objects a layout keeps (Layout mode in a level hides the rest, Make Layout in the editor deletes it):
-// only objects with a hitbox - and the blue / orange teleport portals. The level's invisible logic stays too
-// (triggers, collision blocks, start positions: nobody sees them while playing, and the level needs them).
+// only objects with a hitbox, special blocks like the D block, and the blue / orange teleport portals. The
+// level's invisible logic stays too (triggers, collision blocks, start positions: nobody sees them while playing,
+// and the level needs them).
 namespace objinfo {
     // the blue (747) and orange (749) teleport portal
     inline bool isTeleportPortal(GameObject* o) {
@@ -27,8 +28,19 @@ namespace objinfo {
             default: return true;
         }
     }
+    // special objects that are only something to look at: text (914), particle objects (2065), counter labels (1615)
+    inline bool isVisualOnly(GameObject* o) {
+        int id = o->m_objectID;
+        return !o->m_isTrigger && (id == 914 || id == 2065 || id == 1615);
+    }
+    // special blocks like the D block (and the other letter blocks): they change the player when touched, so a
+    // layout keeps them (before they counted as "no hitbox" and were deleted)
+    inline bool isSpecialBlock(GameObject* o) {
+        return o->m_objectType == GameObjectType::Special && !o->m_isTrigger && !isVisualOnly(o);
+    }
     inline bool keepInLayout(GameObject* o) {
-        return hasHitbox(o) || isTeleportPortal(o) || o->m_isTrigger ||
+        if (isVisualOnly(o)) return false;
+        return hasHitbox(o) || isTeleportPortal(o) || isSpecialBlock(o) || o->m_isTrigger ||
                o->m_objectType == GameObjectType::CollisionObject || o->m_objectID == 31;    // 31 = start position
     }
 }
@@ -146,6 +158,8 @@ namespace counter {
         bool release;
         cocos2d::CCPoint pos;    // where it happened in the level
         float exact = -1.f;      // window length with decimals (Decimal windows), -1 = whole frames only
+        // how far the input could be early / late (frames, with decimals) - its window is early + late; -1 = unknown
+        float earlyEdge = -1.f, lateEdge = -1.f;
     };
     struct TrialLine {
         std::vector<cocos2d::CCPoint> pts;   // path of one counting trial

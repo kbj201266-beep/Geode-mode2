@@ -243,16 +243,21 @@ namespace {
         auto& c = all[idx];
         char buf[128];
         float tps = Cfg::get().currentTps();
-        // Like the reference: the window in frames with 2 decimals (measured between frames, 1/128 frame),
-        // its length in ms (2 decimals) and the click rate that is sure to hit it: Hz = 1 / length = TPS / frames
-        // (0.77 frames -> 3.21 ms -> 312 Hz). Without decimals (they could not be measured) whole frames.
+        // Like NaN's CBF counter: the whole-frame window (frames at the TPS, like its "7 frames") and the exact
+        // window with 3 decimals (measured between frames to 1/1024 frame, like its "(6.812) w/ CBF"), its length
+        // in ms, the click rate that is sure to hit it (Hz = 1 / length = TPS / frames), and how far you may be
+        // early / late. Without decimals (they could not be measured) whole frames only.
         float len = c.exact > 0.001f ? c.exact : static_cast<float>(std::max(1, c.window));
-        if (c.exact > 0.001f)
-            std::snprintf(buf, sizeof buf, "%s%.2ff\n%.2f ms\n%.0f Hz", c.release ? "release " : "", len,
-                          len * tickMs(), tps / len);
-        else
+        if (c.exact > 0.001f) {
+            char edges[48] = "";
+            if (c.earlyEdge >= 0.f && c.lateEdge >= 0.f)
+                std::snprintf(edges, sizeof edges, "\n-%.3f / +%.3f", c.earlyEdge, c.lateEdge);
+            std::snprintf(buf, sizeof buf, "%s%df  (%.3f)\n%.2f ms\n%.0f Hz%s", c.release ? "release " : "", c.window,
+                          len, len * tickMs(), tps / len, edges);
+        } else {
             std::snprintf(buf, sizeof buf, "%s%df\n%.2f ms\n%.0f Hz", c.release ? "release " : "", c.window,
                           len * tickMs(), tps / len);
+        }
         g_last->setString(buf);
         g_last->setColor(colorFor(c.window, c.exact));
     }

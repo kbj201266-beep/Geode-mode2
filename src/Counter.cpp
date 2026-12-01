@@ -67,10 +67,11 @@ namespace {
     // Decimal windows: after the whole-frame edge of a side is found (frame N works, N+1 dies), the edge is
     // searched between them with the input placed BETWEEN two frames, like Click Between Frames: the tick of the
     // input is split in two physics steps - up to the exact moment, the input, the rest. Only those two steps
-    // differ from a normal run. Binary search, kRefineSteps runs per edge -> 1/128 frame, 2 real decimals.
+    // differ from a normal run. Binary search, kRefineSteps runs per edge -> 1/1024 frame (about 0.004 ms at
+    // 240 TPS), so all 3 decimals shown are real (like NaN's "(3.451) w/ CBF").
     // (Before, the decimal runs asked the game for 8 small steps per frame, but GD rounds every update to whole
     // 1/240 s ticks - nothing was really split and the decimals came out in coarse 1/8 steps like .38 / .50.)
-    constexpr int kRefineSteps = 7;
+    constexpr int kRefineSteps = 10;
     constexpr int kConverge = 4;         // a shifted run that matches the unshifted one this many ticks: survived
 
     constexpr int kSurvive = 120;        // the first (unchanged) run plays this many ticks past the last input
@@ -368,12 +369,14 @@ namespace {
         for (size_t i = 0; i < s.results.size(); ++i) {
             auto& r = s.results[i];
             // 25+ frame windows (free inputs) get no ring, no sound and no entry
+            // early / late edges with decimals: whole frames + the measured part of the next frame
+            auto edge = [](int whole, float frac) { return frac >= 0.f ? static_cast<float>(whole) + frac : -1.f; };
             if (r.counted && shownWindow(r.window()))
                 out.push_back({r.frame, r.window(), false, i < s.clickPos.size() ? s.clickPos[i] : CCPoint(kNoPos, kNoPos),
-                               r.exactWindow()});
+                               r.exactWindow(), edge(r.early, r.earlyFrac), edge(r.late, r.lateFrac)});
             if (r.relCounted && r.relFrame >= 0 && shownWindow(r.relWindow()))
                 out.push_back({r.relFrame, r.relWindow(), true, i < s.relPos.size() ? s.relPos[i] : CCPoint(kNoPos, kNoPos),
-                               r.exactRelWindow()});
+                               r.exactRelWindow(), edge(r.relEarly, r.relEarlyFrac), edge(r.relLate, r.relLateFrac)});
         }
         return out;
     }
@@ -946,7 +949,7 @@ namespace {
             s.refMid = (s.refLo + s.refHi) * 0.5f;
             return;
         }
-        // the edge lies between refLo and refHi (1/128 frame apart): take the middle
+        // the edge lies between refLo and refHi (1/1024 frame apart): take the middle
         fracOf(s.results[s.k], s.dir) = (s.refLo + s.refHi) * 0.5f;
         nextSide();
     }
@@ -1802,19 +1805,23 @@ std::string infoText() {
         o << "#" << (i + 1) << "  frame " << r.frame;
         // decimal window, and the exact click rate needed for it (TPS / window)
         float tpsNow = Cfg::get().currentTps();
-        auto dec = [tpsNow](float v) {
-            return v > 0.001f ? fmt::format(" = {:.2f}f, {:.2f} ms, {:.2f} Hz", v, v * 1000.f / tpsNow, tpsNow / v)
-                              : std::string();
+        // window with 3 decimals, how far early / late (decimals), its length in ms and the Hz that always hits it
+        auto dec = [tpsNow](float v, int early, float ef, int late, float lf) {
+            if (v <= 0.001f) return std::string();
+            std::string edges = ef >= 0.f && lf >= 0.f ? fmt::format(" [-{:.3f} / +{:.3f}]", early + ef, late + lf)
+                                                       : std::string();
+            return fmt::format(" = {:.3f}f{}, {:.3f} ms, {:.1f} Hz", v, edges, v * 1000.f / tpsNow, tpsNow / v);
         };
         if (r.counted) {
             if (shownWindow(r.window()))
-                o << "  click " << r.window() << "f (-" << r.early << " / +" << r.late << ")" << dec(r.exactWindow());
+                o << "  click " << r.window() << "f (-" << r.early << " / +" << r.late << ")"
+                  << dec(r.exactWindow(), r.early, r.earlyFrac, r.late, r.lateFrac);
             else o << "  click 25f+ (free)";
         }
         if (r.relCounted) {
             if (shownWindow(r.relWindow()))
                 o << "  release " << r.relWindow() << "f (-" << r.relEarly << " / +" << r.relLate << ")"
-                  << dec(r.exactRelWindow());
+                  << dec(r.exactRelWindow(), r.relEarly, r.relEarlyFrac, r.relLate, r.relLateFrac);
             else o << "  release 25f+ (free)";
         }
         if (!note.empty()) o << "  [" << note << "]";

@@ -236,8 +236,9 @@ void sync(PlayLayer* pl) {
 
 // Layout mode:
 //  - background and ground are the default blue and stay that way (color triggers are ignored),
-//  - EVERY object without a hitbox is hidden (decoration, "no touch" objects, text, particles...) - except the
-//    blue and orange teleport portals (the same rule as Make Layout in the editor, objinfo in Common.hpp),
+//  - EVERY object without a hitbox is hidden (decoration, "no touch" objects, text, particles...) - except
+//    special blocks like the D block and the blue / orange teleport portals (the same rule as Make Layout in the
+//    editor, objinfo in Common.hpp),
 //  - every object with a hitbox is white - also hidden / invisible blocks - and has no glow.
 // The object loop only runs when the setting actually changed (or a new level opened), never on every death.
 // Turning it off restores the objects; the colors come back with the next restart.
@@ -264,7 +265,7 @@ namespace {
     // turned white in layout mode (blocks, spikes, orbs, pads, portals...). The teleport portals keep their
     // blue / orange (so entrance and exit can be told apart); triggers are never touched.
     bool whitened(GameObject* o) {
-        if (isDeco(o) || o->m_isTrigger || objinfo::isTeleportPortal(o)) return false;
+        if (isDeco(o) || o->m_isTrigger || objinfo::isTeleportPortal(o) || objinfo::isSpecialBlock(o)) return false;
         switch (o->m_objectType) {
             case GameObjectType::Decoration:
             case GameObjectType::Modifier:
@@ -291,6 +292,8 @@ bool blockTrigger(GameObject* o) {
         case 1007:                                          // alpha trigger (would make blocks invisible)
         case 2903:                                          // gradient trigger
         case 3029: case 3030: case 3031:                    // BG / G / MG change triggers
+        case 3010: case 3015: case 3021:                    // area tint, edit area tint, enter tint
+        case 3009: case 3014: case 3020:                    // area fade, edit area fade, enter fade (see-through)
             return true;
         default: return false;
     }

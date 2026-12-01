@@ -182,6 +182,8 @@ namespace counter {
     bool onEndAnimation();       // end animation / end screen while counting: blocked (true), counts as survived
     bool holdAttempts();         // counting, its restart or the bot: the attempt counter must not go up
     bool restartPending();       // the counter restarts the level on the next frame
+    bool holdForCard();          // the title card after a count is up: the game stands still, the level waits
+    void releaseCardHold();      // the title card is over: the level starts (bot playback)
     // decimal windows: the counting burst asks what to run next (normal ticks, or one tick split in two steps
     // with a moved input put in between, like Click Between Frames)
     struct StepPlan {
@@ -204,6 +206,12 @@ namespace counter {
 namespace view {
     void reset();              // new level: forget cached nodes
     void update(PlayLayer*);   // window counter overlay: path, donut rings, window numbers, stats
+    // the title card (level name + colored legend) after a count; false if it could not be shown
+    bool showTitleCard(PlayLayer*);
+}
+
+namespace editorlayout {
+    int apply(LevelEditorLayer*);   // turns the level in the editor into a layout; returns objects removed
 }
 
 namespace hud {

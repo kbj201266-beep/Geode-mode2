@@ -478,6 +478,9 @@ class $modify(KtBaseLayer, GJBaseGameLayer) {
         auto& c = Cfg::get();
         auto pl = PlayLayer::get();
         bool mine = pl && static_cast<GJBaseGameLayer*>(pl) == this;
+        // the title card after a count is on screen: the game stands still under it; the level (bot playback)
+        // starts from the beginning once the card is over
+        if (mine && kt::counter::holdForCard()) return;
         if (mine && kt::counter::isCounting() && !g_fastForward) {
             if (g_ready == pl) {
                 countBurst(pl);

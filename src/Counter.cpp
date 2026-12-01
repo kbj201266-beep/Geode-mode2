@@ -130,6 +130,7 @@ namespace {
         bool needReset = false, trialDead = false, completed = false, injecting = false;
         bool restartAfter = false;           // put the player back at the level start on the next frame
         bool quietRestart = false;           // that restart ends a count: it is not one of your attempts
+        bool cardHold = false;               // the title card after a count is on screen: the level waits
         bool ownReset = false;               // a reset done by the counter itself is running right now
         int stepFrame = 0;                   // frame number of the physics step being processed right now
         bool inStep = false;                 // inside a physics step right now (between beforeStep and afterStep)
@@ -713,6 +714,9 @@ namespace {
     // ---------- trial construction ----------
     bool makeRefineTrial(int click, int side);
 
+    // the press is moved on its own when its release matters (ship, wave, robot: the hold length changes the path)
+    bool pressAlone(int click) { return click < static_cast<int>(s.relMatters.size()) && s.relMatters[click]; }
+
     // click = -1 builds the untouched macro (baseline). Returns false if the shift is impossible
     // (it would reorder inputs, or the release would come before its press / after the next click).
     bool makeTrial(int click, int off, int side) {
@@ -744,10 +748,16 @@ namespace {
             if (s.trial[c.rel].frame <= s.trial[c.down].frame) return false;
             if (s.trial[c.rel].frame >= c.nextPress) return false;
         } else {
+            // The window of an input is measured by moving THAT input only, everything else stays where it was
+            // (the standard way). Where the release matters (ship, wave, robot) the press moves alone - before,
+            // its release was moved along, which changed the hold and gave other windows. Where the release
+            // does not matter (cube, ball, UFO...) it moves along, so a short tap is not blocked by its own release.
+            bool pressOnly = c.rel >= 0 && pressAlone(click);
             s.trial[c.down].frame += off;
-            if (c.rel >= 0) s.trial[c.rel].frame += off;
+            if (c.rel >= 0 && !pressOnly) s.trial[c.rel].frame += off;
             if (s.trial[c.down].frame < 1) return false;
             if (s.trial[c.down].frame >= c.nextPress) return false;
+            if (pressOnly && s.trial[c.down].frame >= s.trial[c.rel].frame) return false;   // not past its release
             // the respawn point is before the earliest press we try; never move a press in front of it
             if (s.cpOk[click] == 1 && s.trial[c.down].frame < s.cpFrame[click]) return false;
         }
@@ -783,12 +793,13 @@ namespace {
                  : side == RefRelEarly ? r.relEarly : r.relLate;
         double shift = (early ? -1.0 : 1.0) * (edge + static_cast<double>(s.refMid));
         std::vector<int> moved;
+        bool pressOnly = !relOnly && c.rel >= 0 && pressAlone(click);
         if (relOnly) {
             if (c.rel < 0) return false;
             moved.push_back(c.rel);
         } else {
             moved.push_back(c.down);
-            if (c.rel >= 0) moved.push_back(c.rel);
+            if (c.rel >= 0 && !pressOnly) moved.push_back(c.rel);    // same rule as the whole-frame search
         }
         int lastTick = 0;
         for (int idx : moved) {
@@ -796,34 +807,30 @@ namespace {
             double t = in.frame + shift;
             int k = static_cast<int>(std::floor(t));
             float tau = static_cast<float>(t - k);
-            if (std::fabs(tau - 0.5f) < 1e-4f) tau = 0.5f + 1e-4f;      // keep both split steps clear of x.5
             if (tau < 1e-4f) tau = 1e-4f;
             s.splits.push_back({k, tau, in.down, in.p1});
-            lastTick = std::max({lastTick, in.frame, k + 2});
+            lastTick = std::max({lastTick, in.frame, k + 1});
         }
-        // keep away from the neighbours: the split needs the tick before / after the input for itself
+        // keep away from the neighbours: the split tick belongs to the moved input alone
         double tDown = s.macro[c.down].frame + (relOnly ? 0.0 : shift);
         if (relOnly) {
             double tRel = s.macro[c.rel].frame + shift;
-            if (tRel <= s.macro[c.down].frame + 2 || tRel >= c.nextPress - 2) return false;
+            if (tRel <= s.macro[c.down].frame + 1 || tRel >= c.nextPress - 1) return false;
         } else {
-            if (tDown >= c.nextPress - 2) return false;
+            if (tDown >= c.nextPress - 1) return false;
+            if (pressOnly && tDown >= s.macro[c.rel].frame - 1) return false;     // not past its own release
             int start = s.cpOk[click] == 1 ? s.cpFrame[click] : 1;
-            if (tDown < start + 2) return false;                         // before the respawn point
+            if (tDown < start + 1) return false;                         // before the respawn point
         }
-        for (size_t i = 1; i < s.splits.size(); ++i) {                   // two splits may not share ticks
-            auto& a = s.splits[i - 1];
-            auto& b = s.splits[i];
-            int aEnd = a.tau >= 0.5f ? a.tick + 2 : a.tick + 1;
-            int bStart = b.tau >= 0.5f ? b.tick : b.tick - 1;
-            if (bStart < aEnd) return false;
+        for (size_t i = 1; i < s.splits.size(); ++i) {                   // two splits may not share a tick
+            if (s.splits[i].tick < s.splits[i - 1].tick + 1) return false;
         }
         // the moved inputs leave the normal list (highest index first, so the others keep their place)
         std::sort(moved.rbegin(), moved.rend());
         for (int idx : moved) s.trial.erase(s.trial.begin() + idx);
         s.checkFrame = c.checkFrame;
         // from a checkpoint the physics run free; a full restart follows the recording until just before
-        s.fixUntil = s.cpOk[click] == 1 ? 0 : std::min(s.cpFrame[click], static_cast<int>(std::floor(tDown)) - 2);
+        s.fixUntil = s.cpOk[click] == 1 ? 0 : std::min(s.cpFrame[click], static_cast<int>(std::floor(tDown)) - 1);
         s.convergeFrom = lastTick + 1;
         s.refining = true;
         return true;
@@ -980,6 +987,9 @@ namespace {
         s.msg = "Done - Playback on";
         log::info("[counter] counting done: Playback switched on");
         FMODAudioEngine::sharedEngine()->playEffect(std::string("ding_9.wav"_spr), 1.f, 1.f, 1.f);
+        // the title card (level name + colored legend) comes first; the level only starts when it is over
+        s.cardHold = true;
+        if (!view::showTitleCard(PlayLayer::get())) s.cardHold = false;
     }
 
     void scheduleNext() {
@@ -1139,6 +1149,7 @@ void onLevelEnter(PlayLayer* pl) {
     s.levelName = (pl && pl->m_level) ? std::string(pl->m_level->m_levelName) : std::string();
     s.restartAfter = false;      // a fresh level is already at the start
     s.quietRestart = s.ownReset = false;
+    s.cardHold = false;
     g_lastProg = -1;
     s.armed = s.recording = false;
     if (s.mode == Mode::Record) {  // Record chosen before entering: start recording from this level's start
@@ -1162,6 +1173,7 @@ void onLevelEnter(PlayLayer* pl) {
 void onLevelExit() {
     if (active()) stop("Stopped");
     s.restartAfter = false;
+    s.cardHold = false;
     finishRecording();           // quitting the level saves what was recorded so far
     s.armed = s.recording = false;
     releaseCps();
@@ -1356,10 +1368,15 @@ bool onEndAnimation() {
 bool holdAttempts() { return active() || s.ownReset || playing(); }
 bool restartPending() { return s.restartAfter; }
 
-// Decimal trials: what the counting burst runs next. Normal ticks up to the tick of a moved input, then that
-// tick split in two steps with the input put in between (see Split): input at tick + tau ->
-//   tau >= 0.5: [tick, tick+tau) and [tick+tau, tick+2)       tau < 0.5: [tick-1, tick+tau) and [tick+tau, tick+1)
-// so both steps are at least half a tick long (GD rounds every update to whole steps of 1/240 s).
+// the title card after a count: the game stands still under it, and the level starts when it is over
+bool holdForCard() { return s.cardHold; }
+void releaseCardHold() { s.cardHold = false; }
+
+// Decimal trials: what the counting burst runs next. Normal ticks up to the tick of a moved input, then that ONE
+// tick split exactly like tick splitting / Click Between Frames: [tick, tick+tau), the input, [tick+tau, tick+1).
+// GD's update() runs max(1, round(time x 240)) steps of time / steps each (read from the game), so a part of a
+// tick of any length runs as one step of exactly that length. Before, the split used steps of 1 to 1.5 ticks
+// (to stay above half a tick), which bent the physics around the input and moved the decimals.
 StepPlan planStep(GJBaseGameLayer* l) {
     StepPlan p;
     if (!active() || !s.refining || s.needReset || s.splitBroken) return p;
@@ -1370,15 +1387,14 @@ StepPlan planStep(GJBaseGameLayer* l) {
         return p;
     }
     auto const& sp = s.splits[s.splitIdx];
-    bool late = sp.tau >= 0.5f;
-    int start = late ? sp.tick : sp.tick - 1;
+    int start = sp.tick;
     if (f < start) {
         p.kind = StepPlan::Ticks;
         p.ticks = std::min(4, start - f);
     } else if (f == start) {
         p.kind = StepPlan::Split;
-        p.a = late ? sp.tau : 1.0 + sp.tau;
-        p.b = late ? 2.0 - sp.tau : 1.0 - sp.tau;
+        p.a = sp.tau;
+        p.b = 1.0 - sp.tau;
         p.frame = f;
         p.tickDx = s.tickDx;
     } else {
@@ -1420,10 +1436,13 @@ void splitDone(GJBaseGameLayer* l, StepPlan const& p, int stepsA, int stepsB, fl
         log::info("[counter] decimal step works: split {:.3f} + {:.3f} ticks, steps {} / {}, moved {:.3f} (one tick {:.3f})",
                   p.a, p.b, stepsA, stepsB, xA1 - xA0, p.tickDx);
     }
-    // the split covered 2 ticks of time: if the game ran another number of steps, shift the frame numbers back
+    // the split covered exactly 1 tick of time in 2 steps: shift the frame numbers back so they stay real ticks
     int ran = rawFrame(l) + s.frameShift - p.frame;
-    s.frameShift += 2 - ran;
+    s.frameShift += 1 - ran;
     ++s.splitIdx;
+    // the half steps are no measure of one tick's movement: keep the value from before the split
+    s.tickDx = p.tickDx;
+    s.lastXFrame = -1;
 }
 
 double tickSeconds() { return 1.0 / Cfg::get().currentTps(); }
@@ -1520,7 +1539,7 @@ void onReset(PlayLayer* pl) {
 }
 
 void update(PlayLayer* pl) {
-    if (s.restartAfter && !active()) {
+    if (s.restartAfter && !active() && !s.cardHold) {      // (after a count: only once the title card is gone)
         s.restartAfter = false;
         g_forceArm = s.armed;
         s.ownReset = s.quietRestart;

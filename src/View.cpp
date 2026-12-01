@@ -257,12 +257,13 @@ namespace {
         g_last->setColor(colorFor(c.window, c.exact));
     }
 
-    // ---- title card when counting starts (like NaN's CBF counter videos) ----
+    // ---- title card after a count (like NaN's CBF counter videos) ----
     // Black screen: the level's name on the left, the colorful legend of the window groups on the right
-    // ("4-5 Frames (<60Hz FP)" / "(16.7-20.8ms)"), biggest group at the top. A few seconds, then it fades out.
-    void showTitleCard(PlayLayer* pl) {
+    // ("4-5 Frames (<60Hz FP)" / "(16.7-20.8ms)"), biggest group at the top. A few seconds, then it fades out -
+    // and only then the level starts (the counter holds the game until the card calls releaseCardHold).
+    bool buildTitleCard(PlayLayer* pl) {
         auto scene = CCDirector::get()->getRunningScene();
-        if (!scene || !pl) return;
+        if (!scene || !pl) return false;
         if (auto old = scene->getChildByID("kt-title-card")) old->removeFromParentAndCleanup(true);
         auto win = CCDirector::get()->getWinSize();
         auto card = CCLayerColor::create({0, 0, 0, 255});
@@ -304,8 +305,10 @@ namespace {
             }
         }
         scene->addChild(card, 10000);
-        card->runAction(CCSequence::create(CCDelayTime::create(3.5f), CCFadeOut::create(0.6f), CCRemoveSelf::create(),
-                                           nullptr));
+        card->runAction(CCSequence::create(CCDelayTime::create(3.5f), CCFadeOut::create(0.6f),
+                                           geode::cocos::CallFuncExt::create([] { counter::releaseCardHold(); }),
+                                           CCRemoveSelf::create(), nullptr));
+        return true;
     }
 
     // ---- left side bucket list, counting up one by one ----
@@ -460,15 +463,14 @@ void update(PlayLayer* pl) {
     }
     auto& c = Cfg::get();
     bool counting = counter::isCounting();
-    // counting just started: the title card with the level name and the colored legend
-    static bool s_wasCounting = false;
-    if (counting && !s_wasCounting) showTitleCard(pl);
-    s_wasCounting = counting;
     updateCounting(pl, counting);       // the counting progress is always shown, whatever the overlay switch
     updatePath(pl, false);              // the white path line of the replay is not drawn any more
     updateRings(pl, c.counterOverlay);
     updateLast(pl, c.counterHud && !counting);     // "Window cue on screen" (Display tab)
     updateStats(pl, c.counterList);
 }
+
+// after a count: the title card, the level waits for it (see buildTitleCard)
+bool showTitleCard(PlayLayer* pl) { return buildTitleCard(pl); }
 
 } // namespace kt::view

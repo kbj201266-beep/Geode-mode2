@@ -18,6 +18,7 @@
 #include <Geode/modify/CCScheduler.hpp>
 #include <Geode/modify/EffectGameObject.hpp>
 #include <Geode/modify/GradientTriggerObject.hpp>
+#include <Geode/modify/GameObject.hpp>
 
 #include <chrono>
 #include <optional>
@@ -382,6 +383,10 @@ class $modify(KtBaseLayer, GJBaseGameLayer) {
     }
 
     void handleButton(bool down, int button, bool isPlayer1) {
+        // CPS (top right): only YOUR clicks - not the bot, the autoclicker or the counter's test runs. Counted
+        // before the counter may swallow the click, so it also shows while the bot plays.
+        if (button == 1 && ktIsLevel() && !kt::counter::injecting() && !kt::autoclick::injecting())
+            kt::hud::onUserButton(down, isPlayer1);
         if (!kt::counter::filterInput(down, button, isPlayer1)) return;
         kt::counter::onInput(this, down, button, isPlayer1);
         GJBaseGameLayer::handleButton(down, button, isPlayer1);
@@ -536,7 +541,7 @@ class $modify(KtEditorLayer, LevelEditorLayer) {
     }
 };
 
-// Layout mode: color / pulse / alpha triggers stay in the level but do nothing when they fire.
+// Layout mode: color / pulse / alpha / shader / shake triggers stay in the level but do nothing when they fire.
 class $modify(KtEffectObject, EffectGameObject) {
     void triggerObject(GJBaseGameLayer* layer, int uniqueID, std::vector<int> const* remapKeys) {
         if (kt::layout::blockTrigger(this)) return;
@@ -548,6 +553,33 @@ class $modify(KtGradientObject, GradientTriggerObject) {
     void triggerObject(GJBaseGameLayer* layer, int uniqueID, std::vector<int> const* remapKeys) {
         if (kt::layout::blockTrigger(this)) return;
         GradientTriggerObject::triggerObject(layer, uniqueID, remapKeys);
+    }
+};
+
+// Layout mode: GD gives every object its color and opacity while the level runs (color channels, HSV, fading at
+// the screen edges, invisible blocks, see-through channels). Objects with a hitbox get white and full opacity
+// instead, objects without a hitbox stay hidden (kt::layout in Cheats.cpp decides; off = nothing changes).
+class $modify(KtLayoutObject, GameObject) {
+    void setObjectColor(ccColor3B const& color) {
+        if (kt::layout::whiteObject(this)) {
+            GameObject::setObjectColor(ccColor3B{255, 255, 255});
+            return;
+        }
+        GameObject::setObjectColor(color);
+    }
+    void setChildColor(ccColor3B const& color) {
+        if (kt::layout::whiteObject(this)) {
+            GameObject::setChildColor(ccColor3B{255, 255, 255});
+            return;
+        }
+        GameObject::setChildColor(color);
+    }
+    void setOpacity(unsigned char opacity) {
+        GameObject::setOpacity(kt::layout::objectOpacity(this, opacity));
+    }
+    void setVisible(bool visible) {
+        if (visible && kt::layout::hideObject(this)) visible = false;
+        GameObject::setVisible(visible);
     }
 };
 

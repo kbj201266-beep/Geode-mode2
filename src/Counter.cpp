@@ -1735,6 +1735,7 @@ void abortCounting(std::string const& why) { if (active()) stop(why); }
 bool isRecording() { return s.recording || s.armed; }
 bool botPlaying() { return s.mode == Mode::Playback && !s.macro.empty(); }
 bool isCounting() { return active(); }
+bool injecting() { return s.injecting; }
 bool baselineRunning() { return s.phase == Phase::Baseline; }
 
 std::string countingText() {

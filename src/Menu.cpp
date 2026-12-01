@@ -390,6 +390,7 @@ namespace {
                     text("green = hold   red = release", 0.f, m_y - 2.f, 0.3f, kMuted, m_content);
                     break;
                 case Display:
+                    addToggle("Show CPS (top right)", c.showCps);
                     addToggle("Layout mode", c.layoutMode);
                     addToggle("Practice music sync", c.practiceSync);
                     addToggle("Counter overlay", c.counterOverlay);

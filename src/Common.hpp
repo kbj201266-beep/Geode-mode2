@@ -83,6 +83,7 @@ namespace noclip {
 namespace autoclick {
     void onStep(GJBaseGameLayer*);   // once per physics tick
     void reset();                    // new attempt: the button starts released
+    bool injecting();                // the autoclicker is pressing right now (not you)
 }
 
 // Safe mode: an attempt in which any tool was used (noclip, speedhack, TPS, hitboxes, trail, hitborders,
@@ -111,7 +112,11 @@ namespace layout {
     void apply(PlayLayer*);    // layout mode: hide decoration, paint hitbox objects white (or undo it)
     void refresh(PlayLayer*);  // every frame: applies a switch change right away (no level re-open needed)
     void reset();              // forget everything about the current level (leaving / entering a level)
-    bool blockTrigger(GameObject*); // layout mode: true = this color / pulse / alpha trigger does nothing
+    bool blockTrigger(GameObject*); // layout mode: true = this color / pulse / alpha / shader / shake trigger does nothing
+    // layout mode, asked by the GameObject hooks while the level runs:
+    bool whiteObject(GameObject*);                                  // true = color it white (it has a hitbox)
+    unsigned char objectOpacity(GameObject*, unsigned char opacity); // see-through -> full opacity
+    bool hideObject(GameObject*);                                   // true = keep it hidden (no hitbox)
     // every level color change goes through this; false = ignore it (layout mode keeps bg/ground blue)
     bool filterColor(int colorID, cocos2d::ccColor3B& color, float& fadeTime, int& copyID);
 }
@@ -191,6 +196,7 @@ namespace counter {
     bool isRecording();
     bool isCounting();
     bool botPlaying();           // Playback mode with a replay: the mod is clicking, not the player
+    bool injecting();            // the counter / bot is pressing right now (not you)
     std::string statusText();
     std::string summaryText();
     std::string countingText();  // "Counting.. 10/26\nETA ~51s"
@@ -260,6 +266,8 @@ namespace hud {
     void update(PlayLayer*);
     void flash(std::string const& text);
     void noclipFlash();          // red screen flash on a noclip death
+    // every press / release of YOURS (not the bot, the autoclicker or the counter's test runs): the CPS top right
+    void onUserButton(bool down, bool p1);
 }
 
 namespace ui {

@@ -50,8 +50,14 @@ void reset() {
 namespace kt::autoclick {
 namespace {
     bool g_down = false;
+    bool g_inj = false;      // the autoclicker's own press is running (the CPS top right only counts YOUR clicks)
+    struct Inj {
+        Inj() { g_inj = true; }
+        ~Inj() { g_inj = false; }
+    };
 }
 void reset() { g_down = false; }
+bool injecting() { return g_inj; }
 
 void onStep(GJBaseGameLayer* l) {
     auto& c = Cfg::get();
@@ -60,6 +66,7 @@ void onStep(GJBaseGameLayer* l) {
                !pl->m_hasCompletedLevel && pl->m_player1 && !pl->m_player1->m_isDead && !counter::isCounting() &&
                !counter::botPlaying();
     bool dual = pl && pl->m_gameState.m_isDualMode;
+    Inj inj;
     if (!run) {
         if (g_down && l) {                       // switched off while holding: let go
             g_down = false;
@@ -234,25 +241,37 @@ void sync(PlayLayer* pl) {
 }
 }
 
-// Layout mode:
-//  - background and ground are the default blue and stay that way (color triggers are ignored),
-//  - EVERY object without a hitbox is hidden (decoration, "no touch" objects, text, particles...) - except
-//    special blocks like the D block and the blue / orange teleport portals (the same rule as Make Layout in the
-//    editor, objinfo in Common.hpp),
-//  - every object with a hitbox is white - also hidden / invisible blocks - and has no glow.
+// Layout mode: the same rules as Make Layout in the editor (EditorLayout.cpp) - only nothing is deleted: the level
+// is changed while it is open, and turning the switch off brings the objects back.
+//  - background, ground and middleground are the default blue, the ground line white
+//  - EVERY object without a hitbox is hidden (decoration, "no touch" objects, text, particles...) - except special
+//    blocks like the D block and the blue / orange teleport portals (objinfo in Common.hpp, the same rule as Make
+//    Layout)
+//  - every object with a hitbox is solid white - also see-through, hidden and invisible blocks. GD gives objects
+//    their color and opacity while the level runs, so the GameObject hooks (Hooks.cpp) turn that color into white
+//    and the opacity into full opacity. No glow, no fading at the screen edges, no enter effects.
+//  - every color-changing trigger (color, old color triggers, pulse, gradient, area / enter tint, background /
+//    ground / middleground change), the see-through triggers (alpha, area / enter fade) and the shader and shake
+//    triggers do nothing
 // The object loop only runs when the setting actually changed (or a new level opened), never on every death.
-// Turning it off restores the objects; the colors come back with the next restart.
+// Turning it off restores the objects; their own colors come back with the next restart.
 namespace kt::layout {
 namespace {
     constexpr int kWhite = 1011;
-    constexpr ccColor3B kBg{40, 125, 255};       // GD's default background blue
+    constexpr ccColor3B kBg{40, 125, 255};       // GD's default background blue (also the middleground)
     constexpr ccColor3B kGround{0, 102, 255};    // GD's default ground blue
+    constexpr ccColor3B kWhiteColor{255, 255, 255};
     struct Orig {
         bool hide;
         bool invisible;
+        bool glow;
+        bool noGlow;
+        bool dontFade;
+        bool dontEnter;
+        bool ignoreFade;
+        bool ignoreEnter;
         int base;
         int detail;
-        bool glow;
     };
     PlayLayer* g_owner = nullptr;
     bool g_applied = false;
@@ -261,6 +280,11 @@ namespace {
     // hidden in layout mode: every visible object without a hitbox (only the teleport portals stay)
     bool isDeco(GameObject* o) {
         return !objinfo::keepInLayout(o);
+    }
+    // what stays on screen (not the level's invisible logic: triggers, collision blocks, start positions)
+    bool shown(GameObject* o) {
+        return !isDeco(o) && !o->m_isTrigger && o->m_objectType != GameObjectType::CollisionObject &&
+               o->m_objectID != 31;
     }
     // turned white in layout mode (blocks, spikes, orbs, pads, portals...). The teleport portals keep their
     // blue / orange (so entrance and exit can be told apart); triggers are never touched.
@@ -275,14 +299,47 @@ namespace {
             default: return true;
         }
     }
+    // an object of the open level while layout mode is on (not the players, not the pathfinder's dummy)
+    bool levelObject(GameObject* o) {
+        return g_applied && g_owner && o && o->m_objectID > 0 && o != g_owner->m_player1 &&
+               o != g_owner->m_player2;
+    }
+    // one of the objects layout mode changed when it was switched on (practice checkpoints and other objects GD
+    // makes later are never touched)
+    bool changed(GameObject* o) {
+        return g_orig.find(o) != g_orig.end();
+    }
+}
+
+// The GameObject hooks (Hooks.cpp) ask these whenever GD colors / fades / shows an object.
+bool whiteObject(GameObject* o) {
+    return levelObject(o) && whitened(o) && changed(o);
+}
+unsigned char objectOpacity(GameObject* o, unsigned char opacity) {
+    if (!levelObject(o) || !whitened(o) || !changed(o)) return opacity;
+    // switched off by a toggle trigger, broken or collected: GD may hide it this way - leave that alone
+    if (o->m_isGroupDisabled || o->m_isDisabled || o->m_isDisabled2) return opacity;
+    switch (o->m_objectType) {
+        case GameObjectType::SecretCoin:
+        case GameObjectType::UserCoin:
+        case GameObjectType::Collectible:
+        case GameObjectType::Breakable:
+            return opacity > 0 ? 255 : 0;      // solid, but still allowed to vanish when collected / broken
+        default:
+            return 255;                        // see-through, fading and invisible blocks: solid
+    }
+}
+bool hideObject(GameObject* o) {
+    return levelObject(o) && isDeco(o) && changed(o);
 }
 
 // Called by the trigger hooks (Hooks.cpp) whenever a trigger fires. In layout mode the triggers that change
-// colors / opacity do nothing - they stay in the level, they just have no effect.
-// (They used to be left out of the level while it loaded. GD still kept pointers to the left-out objects -
-// groups, linked objects, portals - and big custom levels crashed right when they were entered.)
+// colors / opacity, the shader and the shake triggers do nothing - they stay in the level, they just have no
+// effect. (They used to be left out of the level while it loaded. GD still kept pointers to the left-out objects
+// - groups, linked objects, portals - and big custom levels crashed right when they were entered.)
 bool blockTrigger(GameObject* o) {
     if (!Cfg::get().layoutMode || !o) return false;
+    if (o->m_objectID >= 2904 && o->m_objectID <= 2924) return true;     // shader triggers (grayscale, hue...)
     switch (o->m_objectID) {
         case 899:                                           // color trigger
         case 29: case 30: case 104: case 105: case 221:     // old color triggers (BG, G, line, obj, col 1)
@@ -294,6 +351,7 @@ bool blockTrigger(GameObject* o) {
         case 3029: case 3030: case 3031:                    // BG / G / MG change triggers
         case 3010: case 3015: case 3021:                    // area tint, edit area tint, enter tint
         case 3009: case 3014: case 3020:                    // area fade, edit area fade, enter fade (see-through)
+        case 1520:                                          // shake trigger
             return true;
         default: return false;
     }
@@ -304,9 +362,10 @@ bool blockTrigger(GameObject* o) {
 bool filterColor(int colorID, ccColor3B& color, float& fadeTime, int& copyID) {
     if (!Cfg::get().layoutMode) return true;
     switch (colorID) {
-        case 1000: color = kBg; break;                 // background
-        case 1001: case 1009: color = kGround; break;  // ground 1 / ground 2
-        default: return false;                         // every other color trigger does nothing
+        case 1000: case 1013: case 1014: color = kBg; break;         // background, middleground 1 / 2
+        case 1001: case 1009: color = kGround; break;                // ground 1 / ground 2
+        case 1002: case 1003: case 1004: color = kWhiteColor; break; // ground line, 3D line, object
+        default: return false;                                       // every other color trigger does nothing
     }
     fadeTime = 0.f;
     copyID = 0;
@@ -322,58 +381,92 @@ void reset() {
 }
 
 void apply(PlayLayer* pl) {
-    if (g_owner != pl) {
+    // switched in the menu while the level is already running (not the first call when the level opens)
+    bool running = g_owner == pl;
+    if (!running) {
         g_owner = pl;
         g_orig.clear();
         g_applied = false;
     }
-    bool any = Cfg::get().layoutMode;
-    if (any) {
-        // set background and ground to blue right away (cheap: three channels)
-        for (int id : {1000, 1001, 1009}) {
-            ccColor3B col = id == 1000 ? kBg : kGround;
+    bool on = Cfg::get().layoutMode;
+    if (on) {
+        // background / ground / middleground blue and the ground line white right away (cheap: a few channels)
+        for (int id : {1000, 1001, 1009, 1013, 1014, 1002, 1003, 1004}) {
+            ccColor3B col = kWhiteColor;
+            if (id == 1000 || id == 1013 || id == 1014) col = kBg;
+            else if (id == 1001 || id == 1009) col = kGround;
             ccHSVValue hsv{};
             pl->updateColor(col, 0.f, id, false, 1.f, hsv, 0, false, nullptr, 0, 0);
         }
     }
-    if (any == g_applied) return;          // objects already done: no work at all
+    if (on == g_applied) return;           // objects already done: no work at all
     if (!pl->m_objects) return;
-    bool hideDeco = any, white = any, noGlow = any;
+    g_applied = on;                        // from here on the GameObject hooks follow the switch
 
     for (auto obj : CCArrayExt<GameObject*>(pl->m_objects)) {
-        if (!obj) continue;
-        bool deco = isDeco(obj), solid = whitened(obj);
-        if (!deco && !solid) continue;
-        if (!g_orig.count(obj)) {
-            if (!any) continue;
-            g_orig[obj] = {obj->m_isHide, obj->m_isInvisibleBlock,
-                           obj->m_baseColor ? obj->m_baseColor->m_colorID : 0,
-                           obj->m_detailColor ? obj->m_detailColor->m_colorID : 0,
-                           obj->m_glowSprite ? obj->m_glowSprite->isVisible() : false};
+        if (!obj || obj->m_isTrigger) continue;          // triggers are never touched (some just do nothing)
+        bool deco = isDeco(obj);
+        bool show = !deco && shown(obj);
+        if (!deco && !show) continue;                    // collision blocks, start positions
+        auto it = g_orig.find(obj);
+        if (it == g_orig.end()) {
+            if (!on) continue;
+            Orig saved{obj->m_isHide,
+                       obj->m_isInvisibleBlock,
+                       obj->m_glowSprite ? obj->m_glowSprite->isVisible() : false,
+                       obj->m_hasNoGlow,
+                       obj->m_isDontFade,
+                       obj->m_isDontEnter,
+                       obj->m_ignoreFade,
+                       obj->m_ignoreEnter,
+                       obj->m_baseColor ? obj->m_baseColor->m_colorID : 0,
+                       obj->m_detailColor ? obj->m_detailColor->m_colorID : 0};
+            it = g_orig.emplace(obj, saved).first;
         }
-        auto& o = g_orig[obj];
+        Orig const& o = it->second;
         // back to the original first, then apply whatever is on now
         obj->m_isHide = o.hide;
         obj->m_isInvisibleBlock = o.invisible;
+        obj->m_hasNoGlow = o.noGlow;
+        obj->m_isDontFade = o.dontFade;
+        obj->m_isDontEnter = o.dontEnter;
+        obj->m_ignoreFade = o.ignoreFade;
+        obj->m_ignoreEnter = o.ignoreEnter;
         if (obj->m_baseColor) obj->m_baseColor->m_colorID = o.base;
         if (obj->m_detailColor) obj->m_detailColor->m_colorID = o.detail;
         if (obj->m_glowSprite) obj->m_glowSprite->setVisible(o.glow);
+        if (!on) continue;
 
-        if (hideDeco && deco) {
+        if (deco) {
             obj->m_isHide = true;
             obj->setVisible(false);
+            if (obj->m_glowSprite) obj->m_glowSprite->setVisible(false);
+            continue;
         }
-        if (white && solid) {
-            // white channel 1011 is always fully opaque, so blocks that were see-through become visible too
+        if (whitened(obj)) {
+            // see-through / hidden / invisible blocks become solid white: the white channel 1011 is always fully
+            // opaque, and the hooks turn every color GD gives this object into white and its opacity into full
             obj->m_isHide = false;
             obj->m_isInvisibleBlock = false;
             if (obj->m_baseColor) obj->m_baseColor->m_colorID = kWhite;
             if (obj->m_detailColor) obj->m_detailColor->m_colorID = kWhite;
+            // switched on while the level runs: the blocks on screen turn white at once, not only when GD colors
+            // them the next time (when the level opens, GD colors every block anyway as it comes on screen)
+            if (running && obj->getParent() && obj->isVisible()) {
+                obj->setObjectColor(kWhiteColor);
+                obj->setChildColor(kWhiteColor);
+                obj->setOpacity(obj->getOpacity());
+            }
         }
-        if (noGlow && obj->m_glowSprite) obj->m_glowSprite->setVisible(false);
+        // like Make Layout: no glow, no fading at the screen edges, no enter effects
+        obj->m_hasNoGlow = true;
+        if (obj->m_glowSprite) obj->m_glowSprite->setVisible(false);
+        obj->m_isDontFade = true;
+        obj->m_ignoreFade = true;
+        obj->m_isDontEnter = true;
+        obj->m_ignoreEnter = true;
     }
-    if (!any) g_orig.clear();
-    g_applied = any;
+    if (!on) g_orig.clear();
 }
 
 // every frame: a change of the switch is applied right away (cheap: nothing happens when nothing changed)

@@ -30,6 +30,9 @@ jobs:
           sdk: given              # the Geode version written in mod.json (nightly broke when Geode moved to 6.1)
           combine: true
           target: ${{ matrix.config.target }}
+          # no compile cache: the "Setup sccache" step failed because the sccache download was broken
+          # ("tar: This does not look like a tar archive"). The mod builds a bit slower without it, that is all.
+          ccache-variant: ''
 
   package:
     name: Package builds

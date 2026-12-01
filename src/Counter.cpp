@@ -16,7 +16,9 @@
 //                     a broken checkpoint made every shift die, so every click showed "1".
 //                   - shift the click (with its release) earlier / later by 1,2,3... frames  -> click window
 //                   - shift only the release earlier / later                                 -> release window
-//                 A shift "works" if the player survives until the NEXT click. window = early + late + 1.
+//                 A shift "works" if the player survives until the NEXT INPUT THAT MATTERS (like NaN's counter):
+//                 a ship / wave / robot press until its own release, a release or any other press until the
+//                 next press. window = early + late + 1 (with decimals: measured between frames).
 //                 The respawn goes through the game's own practice respawn (resetLevel with our checkpoint),
 //                 so every object, orb, trigger and moving block is reset exactly like a real respawn.
 //              3) when done, the level restarts from the beginning and the bot plays the replay (Playback).
@@ -71,12 +73,20 @@ namespace {
     constexpr int kRefineSteps = 7;
     constexpr int kConverge = 4;         // a shifted run that matches the unshifted one this many ticks: survived
 
-    constexpr int kSurvive = 120;        // a shifted run must also survive this many ticks after the input
+    constexpr int kSurvive = 120;        // the first (unchanged) run plays this many ticks past the last input
 
     struct Click {
         int down = 0;        // index into macro
         int rel = -1;        // index of the matching release (-1 = held to the end)
-        int checkFrame = 0;  // surviving until here = success (next click, and at least kSurvive ticks)
+        // A moved input "works" if the player survives until the NEXT INPUT THAT MATTERS (like NaN's counter):
+        // each later input has its own window, so a crash that a later input could avoid is not this one's.
+        //   checkFrame: for the press - its own release where the release matters (ship, wave, robot),
+        //               otherwise the next press
+        //   relCheck:   for the release - the next press
+        // Before, every moved input also had to survive 120 ticks with all later inputs unchanged; in a wave the
+        // later corners then crashed and the windows came out about half of NaN's.
+        int checkFrame = 0;
+        int relCheck = 0;
         int nextPress = 0;   // frame of the next press (inputs may not be moved past it)
     };
 
@@ -390,7 +400,10 @@ namespace {
             }
             // a shift only works if the run survives until the next click AND a while after the input
             // (the recorded inputs keep playing meanwhile)
-            c.checkFrame = std::max(c.nextPress, in.frame + kSurvive);
+            // until the next press for now; after the first run (when it is known whether the release
+            // matters) the press of a ship / wave / robot click only has to reach its own release
+            c.checkFrame = c.nextPress;
+            c.relCheck = c.nextPress;
             s.clicks.push_back(c);
         }
         s.results.assign(s.clicks.size(), Result{});
@@ -738,7 +751,8 @@ namespace {
         s.fixUntil = s.macro[c.down].frame;
         if (click < static_cast<int>(s.cpFrame.size())) s.fixUntil = std::min(s.fixUntil, s.cpFrame[click]);
         if (side == Control) {               // unchanged inputs from this click's checkpoint
-            s.checkFrame = c.checkFrame;
+            // long enough for both of the click's checks (press and release)
+            s.checkFrame = std::max(c.checkFrame, c.relCheck);
             return true;
         }
         bool releaseOnly = side >= RelEarly;
@@ -768,7 +782,9 @@ namespace {
             if (s.trial[i].frame < s.trial[i - 1].frame) return false;
         }
         s.fixUntil = std::min(s.fixUntil, s.trial[c.down].frame);
-        s.checkFrame = c.checkFrame;
+        // survive until the next input that matters (at least one tick after the moved input itself)
+        s.checkFrame = releaseOnly ? std::max(c.relCheck, s.trial[c.rel].frame + 1)
+                                   : std::max(c.checkFrame, s.trial[c.down].frame + 1);
         // the shifted run can be compared with the unshifted one once both versions of the moved input(s)
         // have happened
         int last = std::max(s.trial[c.down].frame, s.macro[c.down].frame);
@@ -828,7 +844,8 @@ namespace {
         // the moved inputs leave the normal list (highest index first, so the others keep their place)
         std::sort(moved.rbegin(), moved.rend());
         for (int idx : moved) s.trial.erase(s.trial.begin() + idx);
-        s.checkFrame = c.checkFrame;
+        // same check as the whole-frame search: until the next input that matters
+        s.checkFrame = relOnly ? std::max(c.relCheck, lastTick + 1) : std::max(c.checkFrame, lastTick + 1);
         // from a checkpoint the physics run free; a full restart follows the recording until just before
         s.fixUntil = s.cpOk[click] == 1 ? 0 : std::min(s.cpFrame[click], static_cast<int>(std::floor(tDown)) - 1);
         s.convergeFrom = lastTick + 1;
@@ -1011,6 +1028,14 @@ namespace {
 
     void finish(bool ok) {
         if (s.phase == Phase::Baseline) {
+            // now it is known which releases matter: the press of a ship / wave / robot click only has to
+            // survive until its own release, its release until the next press (like NaN's counter)
+            for (size_t i = 0; i < s.clicks.size(); ++i) {
+                auto& c = s.clicks[i];
+                c.checkFrame = c.nextPress;
+                c.relCheck = c.nextPress;
+                if (c.rel >= 0 && pressAlone(static_cast<int>(i))) c.checkFrame = s.macro[c.rel].frame;
+            }
             if (!ok) {
                 // The unchanged replay itself dies at deathFrame (a macro that does not finish the level, e.g. one
                 // recorded only up to some point). Nothing after that point can be survived, so:
@@ -1026,7 +1051,10 @@ namespace {
                           d, s.lastDeathId, usable, s.clicks.size());
                 if (usable == 0) { stop("The replay dies before its first click - record a longer run"); return; }
                 s.limit = usable;
-                for (auto& c : s.clicks) c.checkFrame = std::min(c.checkFrame, d);
+                for (auto& c : s.clicks) {
+                    c.checkFrame = std::min(c.checkFrame, d);
+                    c.relCheck = std::min(c.relCheck, d);
+                }
             } else {
                 log::info("[counter] baseline: the replay survives, {} clicks to count", s.clicks.size());
             }
@@ -1097,10 +1125,10 @@ namespace {
                 s.notes[s.k] += std::string(s.notes[s.k].empty() ? "" : ", ") + (s.dir <= DownLate ? "" : "rel") +
                                 (s.off > 0 ? "+" : "") + std::to_string(s.off) + " died +" +
                                 std::to_string(s.lastDeathFrame - press) + " obj " + std::to_string(s.lastDeathId) +
-                                " (need +" + std::to_string(s.clicks[s.k].checkFrame - press) + ")";
+                                " (need +" + std::to_string(s.checkFrame - press) + ")";
                 log::info("[counter] click {} {}{}{}: died at +{} (obj {}), needed +{}", s.k + 1,
                           s.dir <= DownLate ? "press " : "release ", s.off > 0 ? "+" : "", s.off,
-                          s.lastDeathFrame - press, s.lastDeathId, s.clicks[s.k].checkFrame - press);
+                          s.lastDeathFrame - press, s.lastDeathId, s.checkFrame - press);
             }
             if (!s.trialPath.empty()) {
                 s.lines.push_back({s.trialPath, ok});

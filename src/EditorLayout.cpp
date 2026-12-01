@@ -1,9 +1,9 @@
 // Make Layout (level editor): turns the level that is open in the editor into a layout, like the mod
-// "LayoutModeForEditor" by RayDeeUx (which only runs on GD 2.2081, not on 2.2091). Written here from scratch, with
-// the same default choices as that mod:
-//  - shader triggers and shake triggers are deleted (camera triggers stay)
-//  - decoration is deleted "selectively": decoration objects without groups, or whose groups are only used by
-//    Alpha or Pulse triggers (decoration that other triggers move / toggle stays)
+// "LayoutModeForEditor" by RayDeeUx (which only runs on GD 2.2081, not on 2.2091). Written here from scratch:
+//  - EVERY object without a hitbox is deleted (decoration, "no touch" objects, text, particles...) - except the
+//    blue and orange teleport portals. What stays: objects with a hitbox, the teleport portals, and the level's
+//    invisible logic (triggers, collision blocks, start positions) - see objinfo in Common.hpp
+//  - shader, shake, color and pulse triggers are deleted (camera triggers stay)
 //  - every object that is left gets No Glow, Don't Fade, Don't Enter, No Particles and No Audio Scale
 //  - all color channels are reset: normal channels white, background / ground / middleground the default blue,
 //    line / 3D line / object white. Color and pulse triggers are deleted too, so the colors stay like that.
@@ -19,7 +19,7 @@ using namespace geode::prelude;
 namespace kt::editorlayout {
 
 namespace {
-    constexpr int kShake = 1520, kPulse = 1006, kAlpha = 1007;
+    constexpr int kShake = 1520, kPulse = 1006;
     bool isShaderTrigger(int id) { return id >= 2904 && id <= 2924; }
     bool isColorTrigger(int id) {
         return id == 899 || id == 29 || id == 30 || id == 105 || id == 744 || id == 900 || id == 915;
@@ -62,17 +62,6 @@ int apply(LevelEditorLayer* ed) {
     std::vector<GameObject*> all;
     for (auto o : CCArrayExt<GameObject*>(ed->m_objects)) if (o) all.push_back(o);
 
-    // groups that triggers other than Alpha / Pulse work on: decoration in them is kept
-    std::set<int> used;
-    for (auto o : all) {
-        if (!o->m_isTrigger) continue;
-        int id = o->m_objectID;
-        if (id == kAlpha || id == kPulse) continue;
-        if (auto e = typeinfo_cast<EffectGameObject*>(o)) {
-            if (e->m_targetGroupID > 0) used.insert(e->m_targetGroupID);
-        }
-    }
-
     std::vector<GameObject*> remove;
     for (auto o : all) {
         int id = o->m_objectID;
@@ -80,16 +69,11 @@ int apply(LevelEditorLayer* ed) {
             if (isShaderTrigger(id) || id == kShake || isColorTrigger(id) || id == kPulse) remove.push_back(o);
             continue;
         }
-        if (o->m_objectType == GameObjectType::Decoration) {
-            bool keep = false;
-            if (o->m_groups) {
-                int n = std::min<int>(o->m_groupCount, 10);
-                for (int i = 0; i < n; ++i) if (used.count((*o->m_groups)[i])) keep = true;
-            }
-            if (!keep) {
-                remove.push_back(o);
-                continue;
-            }
+        // no hitbox = gone, whatever its groups (only the blue / orange teleport portals and the level's
+        // invisible logic stay)
+        if (!objinfo::keepInLayout(o)) {
+            remove.push_back(o);
+            continue;
         }
         o->m_hasNoGlow = true;
         o->m_isDontFade = true;
@@ -124,8 +108,9 @@ class $modify(KtEditorPause, EditorPauseLayer) {
         LevelEditorLayer* ed = m_editorLayer;
         createQuickPopup("Make Layout",
                          "Turn this level into a <cg>layout</c>?\n"
-                         "Deletes decoration, shader / shake / color / pulse triggers, resets all colors and turns "
-                         "off glow, fades and particles.\n<cr>This can not be undone - save a copy first.</c>",
+                         "Deletes <cy>every object without a hitbox</c> (only the blue / orange teleport portals "
+                         "stay), shader / shake / color / pulse triggers, resets all colors and turns off glow, "
+                         "fades and particles.\n<cr>This can not be undone - save a copy first.</c>",
                          "Cancel", "Make Layout", [ed](FLAlertLayer*, bool yes) {
                              if (!yes || !ed || LevelEditorLayer::get() != ed) return;
                              int n = kt::editorlayout::apply(ed);

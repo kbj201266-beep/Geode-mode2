@@ -7,6 +7,32 @@
 // Public surface of every feature module. Hooks live in Hooks.cpp and only call these.
 namespace kt {
 
+// Which objects a layout keeps (Layout mode in a level hides the rest, Make Layout in the editor deletes it):
+// only objects with a hitbox - and the blue / orange teleport portals. The level's invisible logic stays too
+// (triggers, collision blocks, start positions: nobody sees them while playing, and the level needs them).
+namespace objinfo {
+    // the blue (747) and orange (749) teleport portal
+    inline bool isTeleportPortal(GameObject* o) {
+        return o->m_objectID == 747 || o->m_objectID == 749 || o->m_objectType == GameObjectType::TeleportPortal;
+    }
+    // the player touches / uses it: blocks, slopes, spikes, saws, breakable blocks, orbs, pads, portals, coins...
+    // Decoration, "no touch" objects, text, particles and other special objects have no hitbox.
+    inline bool hasHitbox(GameObject* o) {
+        if (o->m_isTrigger || o->m_isDecoration || o->m_isDecoration2 || o->m_isNoTouch) return false;
+        switch (o->m_objectType) {
+            case GameObjectType::Decoration:
+            case GameObjectType::EnterEffectObject:
+            case GameObjectType::CollisionObject:
+            case GameObjectType::Special: return false;
+            default: return true;
+        }
+    }
+    inline bool keepInLayout(GameObject* o) {
+        return hasHitbox(o) || isTeleportPortal(o) || o->m_isTrigger ||
+               o->m_objectType == GameObjectType::CollisionObject || o->m_objectID == 31;    // 31 = start position
+    }
+}
+
 // Every draw node of the mod. CCDrawNode normally blends as if colors were premultiplied by their alpha; ours are
 // not, so a see-through fill (alpha 0) was ADDED to the screen and every box / line glowed. Normal alpha blending.
 inline cocos2d::CCDrawNode* newDrawNode() {

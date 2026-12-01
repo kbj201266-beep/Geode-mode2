@@ -236,7 +236,8 @@ void sync(PlayLayer* pl) {
 
 // Layout mode:
 //  - background and ground are the default blue and stay that way (color triggers are ignored),
-//  - decoration is hidden,
+//  - EVERY object without a hitbox is hidden (decoration, "no touch" objects, text, particles...) - except the
+//    blue and orange teleport portals (the same rule as Make Layout in the editor, objinfo in Common.hpp),
 //  - every object with a hitbox is white - also hidden / invisible blocks - and has no glow.
 // The object loop only runs when the setting actually changed (or a new level opened), never on every death.
 // Turning it off restores the objects; the colors come back with the next restart.
@@ -256,10 +257,14 @@ namespace {
     bool g_applied = false;
     std::unordered_map<GameObject*, Orig> g_orig;
 
+    // hidden in layout mode: every visible object without a hitbox (only the teleport portals stay)
     bool isDeco(GameObject* o) {
-        return o->m_objectType == GameObjectType::Decoration && !o->m_isTrigger;
+        return !objinfo::keepInLayout(o);
     }
-    bool hasHitbox(GameObject* o) {
+    // turned white in layout mode (blocks, spikes, orbs, pads, portals...). The teleport portals keep their
+    // blue / orange (so entrance and exit can be told apart); triggers are never touched.
+    bool whitened(GameObject* o) {
+        if (isDeco(o) || o->m_isTrigger || objinfo::isTeleportPortal(o)) return false;
         switch (o->m_objectType) {
             case GameObjectType::Decoration:
             case GameObjectType::Modifier:
@@ -334,7 +339,7 @@ void apply(PlayLayer* pl) {
 
     for (auto obj : CCArrayExt<GameObject*>(pl->m_objects)) {
         if (!obj) continue;
-        bool deco = isDeco(obj), solid = hasHitbox(obj);
+        bool deco = isDeco(obj), solid = whitened(obj);
         if (!deco && !solid) continue;
         if (!g_orig.count(obj)) {
             if (!any) continue;

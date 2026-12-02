@@ -565,7 +565,10 @@ class $modify(KtGradientObject, GradientTriggerObject) {
 // stays where it is.
 class $modify(KtEditorUI, EditorUI) {
     bool scrollWheel(float y, float x) {
-        if (kt::ui::isOpen()) return true;
+        if (kt::ui::isOpen()) {
+            kt::ui::wheel(y);
+            return true;
+        }
         return EditorUI::scrollWheel(y, x);
     }
 };

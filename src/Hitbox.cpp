@@ -351,9 +351,13 @@ namespace {
     const ccColor4F kBlueFill{0.04f, 0.1f, 1.f, 1.f};
     const ccColor4F kGreenFill{0.05f, 0.85f, 0.1f, 0.45f};
     const ccColor4F kGreenLine{0.25f, 1.f, 0.25f, 1.f};
+    // wave (NaN's wave view): every block is deadly - see-through red, so the blocks still show through, with
+    // a bright red edge
+    const ccColor4F kWaveRedFill{0.78f, 0.04f, 0.06f, 0.55f};
 
     // One grid for all areas: every cell gets the highest level that covers it.
-    void drawAreas(CCDrawNode* n, std::vector<Area> const& areas, float bw, float fillA) {
+    void drawAreas(CCDrawNode* n, std::vector<Area> const& areas, float bw, float fillA,
+                   ccColor4F redFill = kRedFill) {
         if (areas.empty()) return;
         std::vector<float> xs, ys;
         xs.reserve(areas.size() * 2);
@@ -371,7 +375,7 @@ namespace {
         if (nx <= 0 || ny <= 0) return;
 
         (void)fillA;
-        ccColor4F plain[4] = {{0, 0, 0, 0}, kBlueFill, kGreenFill, kRedFill};
+        ccColor4F plain[4] = {{0, 0, 0, 0}, kBlueFill, kGreenFill, redFill};
         // Very busy screens would need a gigantic grid (cells = columns x rows): that ran out of memory and
         // crashed. Then every area is simply drawn on its own, blue first, red last (red still on top).
         if (static_cast<size_t>(nx) * static_cast<size_t>(ny) > 250000) {
@@ -398,7 +402,7 @@ namespace {
                 for (int i = x0; i < x1 && i < nx; ++i) at(i, j) = std::max(at(i, j), a.level);
         }
 
-        ccColor4F fills[4] = {{0, 0, 0, 0}, kBlueFill, kGreenFill, kRedFill};
+        ccColor4F fills[4] = {{0, 0, 0, 0}, kBlueFill, kGreenFill, redFill};
         ccColor4F borders[4] = {{0, 0, 0, 0}, {0, 0, 0, 0}, kGreenLine, kRedLine};
 
         // fill: cells become as few rectangles as possible (a row run is stacked onto the run above it when
@@ -469,13 +473,12 @@ namespace {
         while (static_cast<int>(t.size()) > limit) t.pop_front();
     }
 
-    void drawCenter(CCDrawNode* n, std::deque<CCPoint> const& t, PlayerObject* p) {
-        ccColor4F yellow{1.f, 0.95f, 0.1f, 1.f};
-        for (size_t i = 1; i < t.size(); ++i) n->drawSegment(t[i - 1], t[i], 0.6f, yellow);
+    void drawCenter(CCDrawNode* n, std::deque<CCPoint> const& t, PlayerObject* p, ccColor4F col) {
+        for (size_t i = 1; i < t.size(); ++i) n->drawSegment(t[i - 1], t[i], 0.6f, col);
         if (!p) return;
         auto c = p->getPosition();
         CCPoint dot[4] = {{c.x - 2.5f, c.y - 2.5f}, {c.x + 2.5f, c.y - 2.5f}, {c.x + 2.5f, c.y + 2.5f}, {c.x - 2.5f, c.y + 2.5f}};
-        n->drawPolygon(dot, 4, yellow, 0.f, yellow);
+        n->drawPolygon(dot, 4, col, 0.f, col);
     }
 
     void drawHitborders(CCDrawNode* n, PlayLayer* pl) {
@@ -483,6 +486,11 @@ namespace {
         auto inner = playerInner(pl->m_player1);
         float ox = outer.size.width / 2, oy = outer.size.height / 2;
         float ix = inner.size.width / 2, iy = inner.size.height / 2;
+        // Wave (like NaN's wave view): the wave dies on every block and slope, so they are red death areas too
+        // (grown by the wave's box), see-through so the level shows through, and the center line is white with a
+        // ring at every click. Passable blocks stay as they are.
+        bool wave = pl->m_player1->m_isDart;
+        ccColor4F redFill = wave ? kWaveRedFill : kRedFill;
 
         // Straight boxes go into the merged grid. Slopes and tilted objects are not rectangles, so they get
         // their exact grown shape as a polygon instead (blue ones under the grid, red/green ones on top).
@@ -492,8 +500,10 @@ namespace {
         viewRange(pl, x0, x1);
         forNear(x0, x1, [&](GameObject* obj) {
             auto kind = kindOf(obj);
-            if (kind == Kind::Passable) kind = Kind::Solid;      // landable like a block (no core if passable)
+            bool passable = kind == Kind::Passable;
+            if (passable) kind = Kind::Solid;      // landable like a block (no core if passable)
             if (kind == Kind::Solid && obj->m_objectType == GameObjectType::Slope && obj->m_slopeIsHazard) kind = Kind::Hazard;
+            if (wave && kind == Kind::Solid && !passable) kind = Kind::Hazard;     // wave: every block kills
             if (needsPolygon(obj)) {
                 auto shape = shapeOf(obj);
                 switch (kind) {
@@ -524,27 +534,30 @@ namespace {
 
         float bw = Cfg::get().hitBorder;
         for (auto& p : blueP) fillPoly(n, p, kBlueFill, 0.f, kBlueFill);
-        drawAreas(n, areas, bw, 1.f);
+        drawAreas(n, areas, bw, 1.f, redFill);
         for (auto& p : greenP) fillPoly(n, p, kGreenFill, bw / 2.f, kGreenLine);
-        for (auto& p : redP) fillPoly(n, p, kRedFill, bw / 2.f, kRedLine);
+        for (auto& p : redP) fillPoly(n, p, redFill, bw / 2.f, kRedLine);
 
-        // the yellow center line gets its points per physics tick (onTick), so it always follows the player
+        // the center line (yellow, white in the wave) gets its points per physics tick (onTick), so it always
+        // follows the player
+        ccColor4F lineCol = wave ? ccColor4F{1.f, 1.f, 1.f, 1.f} : ccColor4F{1.f, 0.95f, 0.1f, 1.f};
         if (g_center1.empty()) pushCenter(g_center1, pl->m_player1);
-        drawCenter(n, g_center1, pl->m_player1);
+        drawCenter(n, g_center1, pl->m_player1, lineCol);
         if (pl->m_gameState.m_isDualMode) {
             if (g_center2.empty()) pushCenter(g_center2, pl->m_player2);
-            drawCenter(n, g_center2, pl->m_player2);
+            drawCenter(n, g_center2, pl->m_player2, lineCol);
         }
-        // a dot on the yellow line at every click and release (like NaN's)
-        ccColor4F yellow{1.f, 0.95f, 0.1f, 1.f};
+        // at every click and release a dot on the line (like NaN's) - in the wave a small white ring
         for (auto& c : g_clicks) {
-            constexpr int seg = 10;
+            constexpr int seg = 12;
             CCPoint pts[seg];
+            float r = wave ? 3.4f : 2.6f;
             for (int i = 0; i < seg; ++i) {
                 float a = 6.2831853f * i / seg;
-                pts[i] = CCPoint(c.x + 2.6f * std::cos(a), c.y + 2.6f * std::sin(a));
+                pts[i] = CCPoint(c.x + r * std::cos(a), c.y + r * std::sin(a));
             }
-            n->drawPolygon(pts, seg, yellow, 0.f, yellow);
+            if (wave) n->drawPolygon(pts, seg, ccColor4F{0.f, 0.f, 0.f, 0.f}, 0.7f, lineCol);
+            else n->drawPolygon(pts, seg, lineCol, 0.f, lineCol);
         }
     }
 

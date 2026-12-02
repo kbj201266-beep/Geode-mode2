@@ -463,11 +463,13 @@ namespace {
     public:
         static ToolkitMenu* create() {
             auto r = new ToolkitMenu();
-            if (r && r->setup()) { r->autorelease(); return r; }
+            if (r && r->setup()) { r->autorelease(); s_current = r; return r; }
             CC_SAFE_DELETE(r);
             return nullptr;
         }
+        static inline ToolkitMenu* s_current = nullptr;     // the open menu (for the mouse wheel)
         ~ToolkitMenu() {
+            if (s_current == this) s_current = nullptr;
             g_open = false;
             Cfg::get().save();      // slider changes are saved however the menu gets closed
         }
@@ -680,6 +682,10 @@ namespace {
             m_status = m_summary = m_nameLabel = m_cardName = m_cardSub = nullptr;
             for (auto& r : m_radios) r = nullptr;
             for (auto& d : m_dec) d = nullptr;
+            m_scrollInner = nullptr;
+            m_scrollMenu = nullptr;
+            m_scrollY = m_scrollMax = 0.f;
+            m_dragging = false;
             m_step = 30.f;
             m_contentMenu = CCMenu::create();
             m_contentMenu->setPosition({0.f, 0.f});
@@ -796,34 +802,113 @@ namespace {
         //   1 Record (play the level)   2 Count   (Stop)
         // then the replay card, the switches, Bands / Copy Info / My Sounds, status and results. Scroll down for
         // the counter settings: decimals, the TPS frames are counted at, multi-press labels.
+        // (v1.10.1 used Geode's ScrollLayer here and the whole tab came out empty. Now the tab moves its own
+        // node up and down and hides what is outside the visible part - nothing can disappear any more.)
         void buildCounter() {
             float cw = contentW();
-            float viewW = cw + 44.f;
-            float viewH = H - 58.f;
-            auto scroll = ScrollLayer::create(CCSize(viewW, viewH));
-            scroll->setPosition({-16.f, -14.f - viewH});
-            m_content->addChild(scroll, 3);
-            // everything is built into "inner" (y = 0 at the top, going down), then put into the scroll layer
+            // everything of the tab is built into "inner", in the same place as before; scrolling moves it up
             auto inner = CCNode::create();
+            m_content->addChild(inner, 3);
             CCNode* outer = m_content;
             m_content = inner;
             m_contentMenu = CCMenu::create();
             m_contentMenu->setPosition({0.f, 0.f});
             inner->addChild(m_contentMenu, 2);
-            m_y = -16.f;
 
             buildCounterTop(cw);
             buildCounterSettings(cw);
 
-            float total = -m_y + 12.f;
-            float ch = std::max(total, viewH);
-            scroll->m_contentLayer->setContentSize(CCSize(viewW, ch));
-            inner->setPosition({16.f, ch});
-            scroll->m_contentLayer->addChild(inner);
-            scroll->scrollToTop();
+            m_scrollInner = inner;
+            m_scrollMenu = m_contentMenu;
+            m_scrollY = 0.f;
+            m_scrollMax = std::max(0.f, -m_y - (kViewTop - kViewBottom()) + 4.f);
             m_content = outer;
-            m_contentMenu = nullptr;       // the tab's buttons live in the scroll layer
+            m_contentMenu = CCMenu::create();       // the arrows on the right, outside the moving part
+            m_contentMenu->setPosition({0.f, 0.f});
+            m_content->addChild(m_contentMenu, 6);
+            if (m_scrollMax > 0.f) {
+                for (int d : {1, -1}) {
+                    auto arrow = CCSprite::createWithSpriteFrameName("GJ_arrow_01_001.png");
+                    arrow->setScale(0.38f);
+                    arrow->setRotation(d > 0 ? 90.f : -90.f);     // up / down
+                    auto b = CCMenuItemSpriteExtra::create(arrow, this, menu_selector(ToolkitMenu::onScrollArrow));
+                    b->setTag(d);
+                    b->setPosition({cw + 22.f, d > 0 ? kViewTop - 12.f : kViewBottom() + 12.f});
+                    m_contentMenu->addChild(b);
+                }
+                text("scroll", cw + 22.f, (kViewTop + kViewBottom()) / 2.f, 0.2f, kMuted, m_content, 0.5f)
+                    ->setRotation(-90.f);
+            }
+            clipScroll();
         }
+
+        // ---------- scrolling of the Window counter tab ----------
+        // drag it (finger / mouse), the arrows on the right, or the mouse wheel in the editor
+        static constexpr float kViewTop = -14.f;          // visible part, in the tab's coordinates
+        float kViewBottom() const { return -(H - 46.f); }
+        CCNode* m_scrollInner = nullptr;
+        CCMenu* m_scrollMenu = nullptr;
+        float m_scrollY = 0.f, m_scrollMax = 0.f, m_lastTouchY = 0.f;
+        bool m_dragging = false;
+
+        void scrollBy(float dy) {
+            if (!m_scrollInner) return;
+            float v = std::clamp(m_scrollY + dy, 0.f, m_scrollMax);
+            if (v == m_scrollY) return;
+            m_scrollY = v;
+            m_scrollInner->setPositionY(m_scrollY);
+            clipScroll();
+        }
+        // only what is inside the visible part is shown (and can be tapped)
+        void clipScroll() {
+            if (!m_scrollInner) return;
+            float top = kViewTop + 6.f, bottom = kViewBottom() - 2.f;
+            auto clip = [&](CCNode* n) {
+                float y = n->getPositionY() + m_scrollY;
+                n->setVisible(y <= top && y >= bottom);
+            };
+            for (auto n : CCArrayExt<CCNode*>(m_scrollInner->getChildren())) {
+                if (n == m_scrollMenu) continue;
+                clip(n);
+            }
+            if (m_scrollMenu)
+                for (auto n : CCArrayExt<CCNode*>(m_scrollMenu->getChildren())) clip(n);
+        }
+        void onScrollArrow(CCObject* s) { scrollBy(static_cast<CCNode*>(s)->getTag() > 0 ? -60.f : 60.f); }
+
+        bool ccTouchBegan(CCTouch* t, CCEvent* e) override {
+            m_dragging = false;
+            if (m_scrollInner && m_scrollMax > 0.f) {
+                auto p = m_content->convertToNodeSpace(t->getLocation());
+                if (p.x > -12.f && p.x < contentW() + 20.f && p.y < kViewTop && p.y > kViewBottom()) {
+                    m_dragging = true;
+                    m_lastTouchY = t->getLocation().y;
+                }
+            }
+            return FLAlertLayer::ccTouchBegan(t, e);
+        }
+        void ccTouchMoved(CCTouch* t, CCEvent* e) override {
+            if (m_dragging) {
+                float y = t->getLocation().y;
+                scrollBy(y - m_lastTouchY);          // finger up = the page moves up
+                m_lastTouchY = y;
+            }
+            FLAlertLayer::ccTouchMoved(t, e);
+        }
+        void ccTouchEnded(CCTouch* t, CCEvent* e) override {
+            m_dragging = false;
+            FLAlertLayer::ccTouchEnded(t, e);
+        }
+        void ccTouchCancelled(CCTouch* t, CCEvent* e) override {
+            m_dragging = false;
+            FLAlertLayer::ccTouchCancelled(t, e);
+        }
+
+    public:
+        // mouse wheel (forwarded by the editor hook): y > 0 = wheel up
+        void wheel(float y) { scrollBy(y > 0.f ? -30.f : 30.f); }
+
+    private:
 
         void buildCounterTop(float cw) {
             text("1. Record (practice mode = whole level)   2. Count", 0.f, m_y + 2.f, 0.24f, kMuted, m_content);
@@ -1041,5 +1126,10 @@ void open() {
 }
 
 bool isOpen() { return g_open; }
+
+// the mouse wheel while the menu is open (the editor hook forwards it): scrolls the Window counter tab
+void wheel(float y) {
+    if (g_open && ToolkitMenu::s_current) ToolkitMenu::s_current->wheel(y);
+}
 
 } // namespace kt::ui

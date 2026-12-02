@@ -276,6 +276,7 @@ namespace hud {
 namespace ui {
     void open();                 // opens the toolkit menu
     bool isOpen();
+    void wheel(float y);         // mouse wheel while the menu is open: scrolls the Window counter tab
     void spawnButton();          // creates the floating, draggable menu button (shown in every scene)
     void refreshButton();        // re-applies size after the slider changed
     cocos2d::CCSprite* modSprite(char const* name);   // one of this mod's own images

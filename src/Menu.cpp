@@ -932,12 +932,15 @@ namespace {
             addButton("Change", cw - 26.f, m_y, menu_selector(ToolkitMenu::onChange), "GJ_button_04.png", 56);
             m_y -= 32.f;
 
-            m_step = 20.f;               // three switches in the space of two (the tab does not scroll)
+            m_step = 20.f;               // switches close together (the settings are further down the scroll)
             addToggle("Show Rings (circles with the window)", Cfg::get().counterOverlay);
             addToggle("Show Results List", Cfg::get().counterList);
-            // CBF windows: every edge is measured with the input placed BETWEEN two frames (like Click Between
-            // Frames), to 1/1024 frame - a few extra runs per click
-            addToggle("CBF Windows (decimals, between frames)", Cfg::get().preciseCount);
+            // CBF Count: every edge is measured with the input placed BETWEEN two frames (like Click Between
+            // Frames), to 1/1024 frame - a few extra runs per click. Off: whole frames only; windows counted with
+            // it show without decimals right away (switch it on again and the decimals are back)
+            addToggle("CBF Count (off = whole frames)", Cfg::get().preciseCount);
+            // Count every click: 25+ frame windows (free inputs) get a "25+" ring too - nothing is skipped
+            addToggle("Count every click (25+ too)", Cfg::get().showFree);
 
             // the band list (colors, names, sounds, ranges), Copy Info, your own sounds
             addButton("Bands", cw / 6.f, m_y, menu_selector(ToolkitMenu::onBands), "GJ_button_01.png", 100);

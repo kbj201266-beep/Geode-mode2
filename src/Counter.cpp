@@ -100,6 +100,8 @@ namespace {
         std::vector<Result> results;
         std::vector<Cue> cues;               // finished windows in frame order (live display)
         int multiGapUsed = -1;               // the multi-press gap the cues were marked with
+        int cueKeyUsed = -1;                 // CBF Count / Count every click the cues were built with
+        int approx = 0;                      // clicks counted against the unchanged run's own end (see finish)
         size_t cueCursor = 0;                // cues already reached in this attempt
         int lastCue = -1;
         std::vector<int> downToClick;        // macro index -> click index (-1 = not a click press)
@@ -395,22 +397,36 @@ namespace {
         std::vector<Cue> out;
         for (size_t i = 0; i < s.results.size(); ++i) {
             auto& r = s.results[i];
-            // 25+ frame windows (free inputs) get no ring, no sound and no entry
+            // 25+ frame windows (free inputs): shown as "25+" with "Count every click" (showFree), else left out.
+            // CBF Count off: no decimals (whole frames), also for windows that were counted with decimals.
             // early / late edges with decimals: whole frames + the measured part of the next frame
-            auto edge = [](int whole, float frac) { return frac >= 0.f ? static_cast<float>(whole) + frac : -1.f; };
-            if (r.counted && shownWindow(r.window()))
-                out.push_back({r.frame, r.window(), false, i < s.clickPos.size() ? s.clickPos[i] : CCPoint(kNoPos, kNoPos),
-                               r.exactWindow(), edge(r.early, r.earlyFrac), edge(r.late, r.lateFrac)});
-            if (r.relCounted && r.relFrame >= 0 && shownWindow(r.relWindow()))
-                out.push_back({r.relFrame, r.relWindow(), true, i < s.relPos.size() ? s.relPos[i] : CCPoint(kNoPos, kNoPos),
-                               r.exactRelWindow(), edge(r.relEarly, r.relEarlyFrac), edge(r.relLate, r.relLateFrac)});
+            bool dec = Cfg::get().preciseCount;
+            auto edge = [dec](int whole, float frac) { return dec && frac >= 0.f ? static_cast<float>(whole) + frac : -1.f; };
+            auto make = [&](int frame, int w, bool rel, CCPoint pos, float exact, float e, float l) {
+                Cue c{frame, w, rel, pos, cbf(exact), e, l};
+                if (!shownWindow(w)) {          // free input: no decimals, no edges
+                    c.isFree = true;
+                    c.exact = c.earlyEdge = c.lateEdge = -1.f;
+                }
+                out.push_back(c);
+            };
+            if (r.counted && listedWindow(r.window()))
+                make(r.frame, r.window(), false, i < s.clickPos.size() ? s.clickPos[i] : CCPoint(kNoPos, kNoPos),
+                     r.exactWindow(), edge(r.early, r.earlyFrac), edge(r.late, r.lateFrac));
+            if (r.relCounted && r.relFrame >= 0 && listedWindow(r.relWindow()))
+                make(r.relFrame, r.relWindow(), true, i < s.relPos.size() ? s.relPos[i] : CCPoint(kNoPos, kNoPos),
+                     r.exactRelWindow(), edge(r.relEarly, r.relEarlyFrac), edge(r.relLate, r.relLateFrac));
         }
         markMulti(out);
         return out;
     }
 
+    // which display settings the cues were built with (CBF Count, Count every click)
+    int cueKey() { return (Cfg::get().preciseCount ? 1 : 0) | (Cfg::get().showFree ? 2 : 0); }
+
     void buildCues() {
         s.cues = collectCues();
+        s.cueKeyUsed = cueKey();
         s.multiGapUsed = std::clamp(Cfg::get().multiGap, 0, 24);
         std::stable_sort(s.cues.begin(), s.cues.end(), [](Cue const& a, Cue const& b) { return a.frame < b.frame; });
         s.cueCursor = 0;
@@ -909,7 +925,11 @@ namespace {
         float ex = r.exactWindow();
         log::info("[counter] click {} (frame {}): window {}f (-{} / +{}){}", s.k + 1, r.frame, r.window(),
                   r.early, r.late, ex >= 0 ? fmt::format("  decimal {:.3f}", ex) : std::string());
-        if (s.clicks[s.k].rel >= 0 && s.k < static_cast<int>(s.relMatters.size()) && s.relMatters[s.k]) {
+        auto const& c = s.clicks[s.k];
+        // counted to the end of the unchanged run (cpOk 4): a release at / past that end cannot be measured
+        bool relPastEnd = c.rel >= 0 && s.k < static_cast<int>(s.cpOk.size()) && s.cpOk[s.k] == 4 &&
+                          s.macro[c.rel].frame >= c.nextPress - 1;
+        if (c.rel >= 0 && !relPastEnd && s.k < static_cast<int>(s.relMatters.size()) && s.relMatters[s.k]) {
             s.dir = RelEarly;
             s.off = -1;
             s.sideDied = false;
@@ -1027,6 +1047,7 @@ namespace {
         int fb = s.fallbacks, br = s.broken;
         std::string extra;
         if (fb) extra += ", " + std::to_string(fb) + " via restart";
+        if (s.approx) extra += " (" + std::to_string(s.approx) + " to the run's end)";
         if (br) extra += ", " + std::to_string(br) + " skipped";
         stop("Done - " + std::to_string(s.limit - br) + " clicks counted" + extra + " - bot plays it now");
         // the bot plays the counted replay right away: the level restarts from the start (stop() asked for it)
@@ -1129,18 +1150,38 @@ namespace {
                 ++s.fallbacks;
                 s.notes[s.k] = "checkpoint failed" + died;
             } else {
-                // even a full restart does not reproduce the recording here: skip this click
-                st = 3;
-                ++s.broken;
-                s.notes[s.k] = "NOT REPRODUCIBLE" + died;
-                s.results[s.k].counted = false;
-                s.results[s.k].relCounted = false;
-                advanceClick();
+                // Even a full restart does not reproduce the recording here. Before, this click was skipped ("?").
+                // Now it is still counted: the unchanged run lives until frame d, so a moved input "works" if its
+                // run lives at least as long (same check, ending at d instead of the next input). Only a run that
+                // already dies before the click itself can measure nothing and is skipped.
+                auto& c = s.clicks[s.k];
+                int press = s.macro[c.down].frame;
+                int d = s.lastDeathFrame;
+                if (d > press + 1) {
+                    st = 4;
+                    ++s.approx;
+                    c.nextPress = std::min(c.nextPress, d);     // no input is moved past that point
+                    c.checkFrame = std::min(c.checkFrame, d);
+                    c.relCheck = std::min(c.relCheck, d);
+                    // (a release at or past the end of the unchanged run cannot be measured: see finishPress)
+                    s.notes[s.k] = "restart, until the unchanged run ends" + died;
+                    s.dir = DownEarly;
+                    s.off = -1;
+                    s.sideDied = false;
+                } else {
+                    st = 3;
+                    ++s.broken;
+                    s.notes[s.k] = "NOT REPRODUCIBLE" + died;
+                    s.results[s.k].counted = false;
+                    s.results[s.k].relCounted = false;
+                    advanceClick();
+                }
             }
             s.lastTrial = "check " + std::string(ok ? "ok" : "FAILED" + died);
             log::info("[counter] click {} control run ({}): {}", kk + 1,
                       st == 1 ? "checkpoint" : st == 2 ? "restart" : st == 0 ? "checkpoint failed -> restart"
-                      : st == 3 ? "not reproducible" : "checkpoint, next offset", s.lastTrial);
+                      : st == 3 ? "not reproducible" : st == 4 ? "restart, until the unchanged run ends"
+                      : "checkpoint, next offset", s.lastTrial);
         } else if (isRefine(s.dir)) {
             // decimal step: the input refMid frames past the whole-frame edge (between two frames)
             bool early = s.dir == RefDownEarly || s.dir == RefRelEarly;
@@ -1390,7 +1431,9 @@ void beforeStep(GJBaseGameLayer* l) {
             auto& c = s.cues[s.cueCursor];
             s.lastCue = static_cast<int>(s.cueCursor);
             ++s.cueCursor;
-            if (c.frame != f) continue;
+            // a frame number can be passed over (the tick counter is rounded, a step can count as two): before,
+            // that cue was skipped without its sound. Now only cues far behind (a jump) stay silent.
+            if (f - c.frame > 3) continue;
             // the window number is shown bottom right (with the Hz you need, see View.cpp), not in the middle
             if (Cfg::get().counterSfx) playCue(c.window, c.exact);
         }
@@ -1732,6 +1775,7 @@ std::string startCounting() {
     }
     s.fallbacks = 0;
     s.broken = 0;
+    s.approx = 0;
     s.notes.assign(nc, "");
     s.lastTrial.clear();
     s.bestShift = 0;
@@ -1789,7 +1833,7 @@ std::string countingText() {
     std::string how;
     if (s.k < static_cast<int>(s.cpOk.size())) {
         int st = s.cpOk[s.k];
-        how = st == 1 ? "checkpoint" : st == -1 ? "checking" : "restart";
+        how = st == 1 ? "checkpoint" : st == -1 ? "checking" : st == 4 ? "restart, to run end" : "restart";
         if (s.refining) how += ", decimals";
     }
     return "Counting.. " + std::to_string(s.k) + "/" + std::to_string(n) + "  (" + how + ")\nETA " + e +
@@ -1858,13 +1902,13 @@ std::string infoText() {
         if (r.counted) {
             if (shownWindow(r.window()))
                 o << "  click " << r.window() << "f (-" << r.early << " / +" << r.late << ")"
-                  << dec(r.exactWindow(), r.early, r.earlyFrac, r.late, r.lateFrac);
+                  << dec(cbf(r.exactWindow()), r.early, r.earlyFrac, r.late, r.lateFrac);
             else o << "  click 25f+ (free)";
         }
         if (r.relCounted) {
             if (shownWindow(r.relWindow()))
                 o << "  release " << r.relWindow() << "f (-" << r.relEarly << " / +" << r.relLate << ")"
-                  << dec(r.exactRelWindow(), r.relEarly, r.relEarlyFrac, r.relLate, r.relLateFrac);
+                  << dec(cbf(r.exactRelWindow()), r.relEarly, r.relEarlyFrac, r.relLate, r.relLateFrac);
             else o << "  release 25f+ (free)";
         }
         if (!note.empty()) o << "  [" << note << "]";
@@ -1875,6 +1919,13 @@ std::string infoText() {
 
 std::vector<Result> const& results() { return s.results; }
 std::vector<Cue> const& cues() {
+    // CBF Count / Count every click was switched: the cues are made again (decimals or whole frames, with or
+    // without the 25+ windows); the ones already reached in this attempt stay reached
+    if (!active() && s.cueKeyUsed != cueKey()) {
+        buildCues();
+        syncCues(s.stepFrame + 1);
+        ++s.version;
+    }
     // the multi-press gap was changed in the settings: the groups are marked again
     int gap = std::clamp(Cfg::get().multiGap, 0, 24);
     if (gap != s.multiGapUsed) {

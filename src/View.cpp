@@ -38,6 +38,7 @@ namespace {
     // whole frames stay a plain number
     std::string windowText(int w, float exact) {
         auto& c = Cfg::get();
+        if (!counter::shownWindow(w)) return "25+";      // free input (Count every click)
         if (exact > 0.001f) return Cfg::num(c.toFrames(exact), c.decFrames);
         float f = c.toFrames(static_cast<float>(w));
         if (std::fabs(f - std::round(f)) < 0.001f) return std::to_string(static_cast<int>(std::lround(f)));
@@ -244,8 +245,13 @@ namespace {
         auto m = multiText(c);
         if (!m.empty()) text += m + "\n";
         text += (c.release ? "release " : "") + windowText(c.window, c.exact) + "f\n";
-        text += Cfg::num(len * 1000.f / tps, cfg.decMs) + " ms\n";
-        text += Cfg::num(tps / len, cfg.decHz) + " Hz";
+        if (c.isFree) {
+            // 25+ frames: a free input, any refresh rate hits it
+            text += "free input";
+        } else {
+            text += Cfg::num(len * 1000.f / tps, cfg.decMs) + " ms\n";
+            text += Cfg::num(tps / len, cfg.decHz) + " Hz";
+        }
         // how far the input may be early / late (only with decimals)
         if (c.exact > 0.001f && c.earlyEdge >= 0.f && c.lateEdge >= 0.f && cfg.decFrames > 0)
             text += "\n-" + Cfg::num(cfg.toFrames(c.earlyEdge), cfg.decFrames) + " / +" +
@@ -376,24 +382,28 @@ namespace {
         }
 
         std::vector<int> counts(cfg.bands.size(), 0);
-        int total = 0, shown = 0;
+        int total = 0, shown = 0, avgN = 0;
         float sum = 0.f;
         auto add = [&](int w, float exact) {
             ++shown;
-            // the average in frames (with decimals when known)
-            sum += cfg.toFrames(exact > 0.001f ? exact : static_cast<float>(w));
+            // the average in frames (with decimals when known); free inputs (25+) have no real size: left out
+            if (counter::shownWindow(w)) {
+                sum += cfg.toFrames(exact > 0.001f ? exact : static_cast<float>(w));
+                ++avgN;
+            }
             int b = cfg.bandFor(w, exact);
             if (b >= 0 && b < static_cast<int>(counts.size())) ++counts[b];
         };
         for (auto& r : counter::results()) {
-            // 25+ frame windows (free inputs) are left out completely, like the reference
-            bool pressFree = r.counted && !counter::shownWindow(r.window());
-            bool relFree = r.relCounted && !counter::shownWindow(r.relWindow());
+            // 25+ frame windows (free inputs): counted with "Count every click", else left out like the reference
+            bool pressFree = r.counted && !counter::listedWindow(r.window());
+            bool relFree = r.relCounted && !counter::listedWindow(r.relWindow());
             if (!pressFree) ++total;
             if (r.relFrame >= 0 && !relFree) ++total;
             if (counting) {                 // while counting: every window finished so far
-                if (r.counted && !pressFree) add(r.window(), r.exactWindow());
-                if (r.relCounted && r.relFrame >= 0 && !relFree) add(r.relWindow(), r.exactRelWindow());
+                auto ex = [](int w, float e) { return counter::shownWindow(w) ? counter::cbf(e) : -1.f; };
+                if (r.counted && !pressFree) add(r.window(), ex(r.window(), r.exactWindow()));
+                if (r.relCounted && r.relFrame >= 0 && !relFree) add(r.relWindow(), ex(r.relWindow(), r.exactRelWindow()));
             }
         }
         if (!counting) {                    // while playing: only what you have reached in this attempt
@@ -410,7 +420,7 @@ namespace {
         char buf[48];
         std::snprintf(buf, sizeof buf, "%.2f%%", total ? 100.f * shown / total : 0.f);
         g_statPct->setString(buf);
-        g_statAvg->setString(Cfg::num(shown ? sum / shown : 0.f, std::max(cfg.decFrames, 1)).c_str());
+        g_statAvg->setString(Cfg::num(avgN ? sum / avgN : 0.f, std::max(cfg.decFrames, 1)).c_str());
     }
 
     // ---- while counting: trial paths + status text ----

@@ -183,6 +183,8 @@ long long Cfg::displayKey() const {
     mix(tpsBypass ? static_cast<long long>(tps) : 240);
     mix(multiOn ? 1 : 2);
     mix(multiGap);
+    mix(preciseCount ? 1 : 2);
+    mix(showFree ? 1 : 2);
     for (int n = 2; n <= 10; ++n)
         for (char ch : multiLabel(n)) mix(ch);
     return static_cast<long long>(k & 0x7FFFFFFFFFFFFFFFULL);

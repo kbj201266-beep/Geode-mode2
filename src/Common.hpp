@@ -153,10 +153,14 @@ namespace counter {
             return relEarlyFrac < 0 || relLateFrac < 0 ? -1.f : relEarly + relLate + relEarlyFrac + relLateFrac;
         }
     };
-    // Windows up to 24 frames are measured exactly and shown. 25 or more is a free input: like the reference it
-    // gets no ring, no sound, no list entry (counting stops searching once a window reaches 25).
+    // Windows up to 24 frames are measured exactly. 25 or more is a free input (counting stops searching once a
+    // window reaches 25). With "Count every click" (showFree, on by default) it is shown as "25+" with a ring,
+    // its band's sound and a list entry - nothing is skipped. Off: like the reference, it is left out.
     constexpr int kMaxShownWindow = 24;
     inline bool shownWindow(int w) { return w <= kMaxShownWindow; }
+    inline bool listedWindow(int w) { return shownWindow(w) || Cfg::get().showFree; }
+    // a measured decimal length, or -1 when CBF Count is off (then everything is whole frames)
+    inline float cbf(float exact) { return Cfg::get().preciseCount ? exact : -1.f; }
     struct Cue {                 // one counted press or release, as shown in the level
         int frame;
         int window;
@@ -167,6 +171,7 @@ namespace counter {
         float earlyEdge = -1.f, lateEdge = -1.f;
         // multi-press ("dongta"): how many presses happen on the same frame (within the gap) as this one; 0 = alone
         int multi = 0;
+        bool isFree = false;      // a 25+ frame window (free input), shown as "25+"
     };
     struct TrialLine {
         std::vector<cocos2d::CCPoint> pts;   // path of one counting trial

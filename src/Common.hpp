@@ -142,8 +142,12 @@ namespace counter {
         int relEarly = 0;
         int relLate = 0;
         bool relCounted = false;
-        int window() const { return early + late + 1; }
-        int relWindow() const { return relEarly + relLate + 1; }
+        // ticks per counted frame: the counter moves inputs in steps of one 240 TPS frame (1 tick at 240 TPS,
+        // 2 at 480, 4 at 960). Before, it moved them by single ticks at any TPS, so a high TPS needed many more
+        // runs (slow, laggy) and every window came out as a bigger number. early / late stay in ticks.
+        int unit = 1;
+        int window() const { return early + late + unit; }
+        int relWindow() const { return relEarly + relLate + unit; }
         // Sub-frame precision (Decimal windows): how far past each whole-frame edge the input can still go,
         // measured with 8 physics steps per frame (like inputs between frames / CBF). -1 = not measured.
         float earlyFrac = -1.f, lateFrac = -1.f, relEarlyFrac = -1.f, relLateFrac = -1.f;
@@ -152,13 +156,18 @@ namespace counter {
         float exactRelWindow() const {
             return relEarlyFrac < 0 || relLateFrac < 0 ? -1.f : relEarly + relLate + relEarlyFrac + relLateFrac;
         }
+        // under 25 frames (240 TPS frames): a real window; 25+ is a free input
+        bool shown() const;
+        bool relShown() const;
     };
     // Windows up to 24 frames are measured exactly. 25 or more is a free input (counting stops searching once a
     // window reaches 25). With "Count every click" (showFree, on by default) it is shown as "25+" with a ring,
     // its band's sound and a list entry - nothing is skipped. Off: like the reference, it is left out.
     constexpr int kMaxShownWindow = 24;
-    inline bool shownWindow(int w) { return w <= kMaxShownWindow; }
-    inline bool listedWindow(int w) { return shownWindow(w) || Cfg::get().showFree; }
+    inline bool shownWindow(int w, int unit = 1) { return w <= kMaxShownWindow * unit; }
+    inline bool Result::shown() const { return shownWindow(window(), unit); }
+    inline bool Result::relShown() const { return shownWindow(relWindow(), unit); }
+    inline bool listed(bool shown) { return shown || Cfg::get().showFree; }
     // a measured decimal length, or -1 when CBF Count is off (then everything is whole frames)
     inline float cbf(float exact) { return Cfg::get().preciseCount ? exact : -1.f; }
     struct Cue {                 // one counted press or release, as shown in the level

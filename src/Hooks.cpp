@@ -505,7 +505,13 @@ class $modify(KtBaseLayer, GJBaseGameLayer) {
         }
         float step = 0.f;
         int n = kt::speed::planSteps(dt, step);
-        for (int i = 0; i < n; ++i) GJBaseGameLayer::update(step);
+        // TPS has no upper limit: run the steps, but never more than ~14 ms per frame. If the device cannot do
+        // all of them, the rest is dropped (the game runs slower than real time instead of freezing).
+        auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < n; ++i) {
+            GJBaseGameLayer::update(step);
+            if ((i & 15) == 15 && std::chrono::steady_clock::now() - t0 > std::chrono::milliseconds(14)) break;
+        }
     }
 };
 

@@ -56,6 +56,7 @@ namespace {
         TextInput* input;          // typed value (editable sliders)
         Slider* slider;
         char const* fmt;
+        bool noMax = false;        // a typed value may go past the slider's end (TPS: no upper limit)
     };
 
     // ---------------------------------------------------------------- small popup base
@@ -498,6 +499,8 @@ namespace {
             if (!FLAlertLayer::init(110)) return false;
             this->setTouchEnabled(true);
             this->setKeypadEnabled(true);
+            // the mouse wheel reaches the menu itself (in a level too, not only in the editor): see scrollWheel
+            this->setMouseEnabled(true);
             m_noElasticity = true;
             g_open = true;
 
@@ -604,11 +607,12 @@ namespace {
         }
 
         // editable = a small text box next to the slider where the exact value can be typed
-        void addSlider(char const* label, float* f, int* i, float lo, float hi, char const* fmt, bool editable = false) {
+        void addSlider(char const* label, float* f, int* i, float lo, float hi, char const* fmt, bool editable = false,
+                       bool noMax = false) {
             text(label, 0.f, m_y, 0.38f, kText, m_content);
             auto sl = Slider::create(this, menu_selector(ToolkitMenu::onSlider), 0.55f);
             float cur = f ? *f : static_cast<float>(*i);
-            sl->setValue((cur - lo) / (hi - lo));
+            sl->setValue(std::clamp((cur - lo) / (hi - lo), 0.f, 1.f));
             sl->setPosition({contentW() - (editable ? 100.f : 78.f), m_y});
             size_t idx = m_sliders.size();
             sl->getThumb()->setTag(static_cast<int>(idx));
@@ -622,14 +626,14 @@ namespace {
                 input->setScale(0.75f);
                 input->setPosition({contentW() - 12.f, m_y});
                 input->setFilter("0123456789.");
-                input->setMaxCharCount(7);
+                input->setMaxCharCount(noMax ? 9 : 7);
                 input->setString(buf);
                 input->setCallback([this, idx](std::string const& s) { onTyped(idx, s); });
                 m_content->addChild(input, 4);
             } else {
                 val = text(buf, contentW() + 10.f, m_y, 0.32f, kAccent, m_content, 1.f);
             }
-            m_sliders.push_back({f, i, lo, hi, val, input, sl, fmt});
+            m_sliders.push_back({f, i, lo, hi, val, input, sl, fmt, noMax});
             m_y -= m_step;
         }
 
@@ -639,10 +643,12 @@ namespace {
             char* end = nullptr;
             float v = std::strtof(s.c_str(), &end);
             if (end == s.c_str()) return;            // nothing parseable yet
-            v = std::clamp(v, r.lo, r.hi);
+            // TPS: no upper limit when typed (the slider just stays at its end)
+            v = r.noMax ? std::max(v, r.lo) : std::clamp(v, r.lo, r.hi);
+            if (!std::isfinite(v)) return;
             if (r.i) *r.i = static_cast<int>(std::round(v));
             else *r.f = v;
-            r.slider->setValue((v - r.lo) / (r.hi - r.lo));
+            r.slider->setValue(std::clamp((v - r.lo) / (r.hi - r.lo), 0.f, 1.f));
             Cfg::get().save();
         }
 
@@ -710,7 +716,8 @@ namespace {
                     addToggle("Speedhack", c.speedhack);
                     addSlider("Speed", &c.speed, nullptr, 0.01f, 10.f, "%.2f", true);
                     addToggle("Physical TPS (240+)", c.tpsBypass);
-                    addSlider("TPS", &c.tps, nullptr, 240.f, 1000.f, "%.0f", true);
+                    // drag up to 2000, or type any number (no upper limit)
+                    addSlider("TPS (type: no limit)", &c.tps, nullptr, 240.f, 2000.f, "%.0f", true, true);
                     addToggle("Show TPS", c.showTps);
                     addToggle("Autoclicker", c.autoclicker);
                     addSlider("CPS (clicks / s)", &c.cps, nullptr, 1.f, 60.f, "%.1f", true);
@@ -843,7 +850,7 @@ namespace {
         }
 
         // ---------- scrolling of the Window counter tab ----------
-        // drag it (finger / mouse), the arrows on the right, or the mouse wheel in the editor
+        // the mouse wheel (in a level and in the editor), dragging (finger / mouse) or the arrows on the right
         static constexpr float kViewTop = -14.f;          // visible part, in the tab's coordinates
         float kViewBottom() const { return -(H - 46.f); }
         CCNode* m_scrollInner = nullptr;
@@ -905,8 +912,23 @@ namespace {
         }
 
     public:
-        // mouse wheel (forwarded by the editor hook): y > 0 = wheel up
-        void wheel(float y) { scrollBy(y > 0.f ? -30.f : 30.f); }
+        // Mouse wheel: turn it down and the Window counter tab goes down (to the Counter Settings), up goes back
+        // up. It comes straight to the menu (in a level and in the editor) and, in the editor, also through the
+        // editor hook - one wheel step is used only once per frame. Like Geode's own scroll lists: y > 0 = down.
+        void wheel(float y) {
+            unsigned frame = CCDirector::get()->getTotalFrames();
+            if (frame == m_wheelFrame || y == 0.f) return;
+            m_wheelFrame = frame;
+            scrollBy(y > 0.f ? 36.f : -36.f);
+        }
+        // the wheel event itself: used up here, so nothing behind the menu (the map) moves
+        bool scrollWheel(float y, float) override {
+            wheel(y);
+            return true;
+        }
+    private:
+        unsigned m_wheelFrame = 0;
+    public:
 
     private:
 
@@ -992,9 +1014,9 @@ namespace {
                 m_y -= m_step;
             }
 
-            text("Frames counted at TPS (0 = game TPS)", 0.f, m_y, 0.34f, kText, m_content);
-            addInput(cw - 18.f, m_y, 90.f, std::to_string(c.frameTps), "0123456789", 4, [](std::string const& s) {
-                Cfg::get().frameTps = std::clamp(std::atoi(s.c_str()), 0, 2000);
+            text("Frames counted at TPS (0 = 240)", 0.f, m_y, 0.34f, kText, m_content);
+            addInput(cw - 18.f, m_y, 90.f, std::to_string(c.frameTps), "0123456789", 9, [](std::string const& s) {
+                Cfg::get().frameTps = std::clamp(std::atoi(s.c_str()), 0, 999999999);
                 Cfg::get().save();
             });
             m_y -= m_step;

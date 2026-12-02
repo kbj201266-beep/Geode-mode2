@@ -81,11 +81,21 @@ namespace {
 
     // ticks kept in the trail: "Trail length" is set for 240 TPS. At a higher TPS the trail gets one box per
     // tick too (smoother), and keeps more of them, so it stays as long in time as at 240.
-    int trailLimit() {
+    // TPS has no upper limit: at a very high TPS not every tick is stored (at most kTrailStore boxes, spread over
+    // the same time), so memory and drawing stay small. Press / release ticks are always stored.
+    constexpr double kTrailStore = 4000.0;
+    double trailWanted() {
         auto& c = Cfg::get();
-        float k = std::max(1.f, c.currentTps() / 240.f);
-        return std::clamp(static_cast<int>(std::lround(static_cast<float>(c.trailTicks) * k)), 10, 4000);
+        double k = std::max(1.0, static_cast<double>(c.currentTps()) / 240.0);
+        if (!std::isfinite(k)) k = 1.0;
+        return std::max(10.0, static_cast<double>(c.trailTicks) * k);
     }
+    // store every n-th tick (1 up to 4000 kept ticks)
+    int trailStride() { return static_cast<int>(std::ceil(std::min(trailWanted(), 1e12) / kTrailStore)); }
+    int trailLimit() {
+        return static_cast<int>(std::ceil(std::min(trailWanted(), 1e12) / trailStride()));
+    }
+    unsigned g_tickNo = 0;           // counts ticks for the stride
 
     // a trail box that can really be the player's box (no stale, empty or stretched box ever gets in)
     bool sanePlayerBox(CCRect const& r) {
@@ -474,7 +484,17 @@ namespace {
     }
 
     void drawCenter(CCDrawNode* n, std::deque<CCPoint> const& t, PlayerObject* p, ccColor4F col) {
-        for (size_t i = 1; i < t.size(); ++i) n->drawSegment(t[i - 1], t[i], 0.6f, col);
+        // one point per tick: at a high TPS most of them are less than half a unit apart - only every point that
+        // moved at least 0.5 from the last drawn one becomes a segment (same line, far fewer segments, no lag)
+        if (!t.empty()) {
+            CCPoint last = t.front();
+            for (size_t i = 1; i < t.size(); ++i) {
+                bool end = i + 1 == t.size();
+                if (!end && std::fabs(t[i].x - last.x) < 0.5f && std::fabs(t[i].y - last.y) < 0.5f) continue;
+                n->drawSegment(last, t[i], 0.6f, col);
+                last = t[i];
+            }
+        }
         if (!p) return;
         auto c = p->getPosition();
         CCPoint dot[4] = {{c.x - 2.5f, c.y - 2.5f}, {c.x + 2.5f, c.y - 2.5f}, {c.x + 2.5f, c.y + 2.5f}, {c.x - 2.5f, c.y + 2.5f}};
@@ -616,34 +636,68 @@ namespace {
         poly(n, cornersIn(playerInner(p), lineW()), kSolidCol, false, alpha);
     }
 
-    // Trail = the real hitbox of every physics tick (one box per tick, not per drawn frame), like QOLMod:
-    // first all outer boxes (red; the tick of a press green, of a release cyan), then all inner boxes (blue) on
-    // top. Older boxes get darker: up to 0.75 is taken off each color channel for the oldest of a full trail.
+    // Trail = the real hitbox of every physics tick (one box per tick, not per drawn frame), filled like the
+    // reference pictures: first all outer boxes (red; the tick of a press green, of a release cyan), then all
+    // inner boxes (blue) on top. Older boxes get darker: up to 0.75 is taken off each color channel for the
+    // oldest of a full trail.
+    // It follows the TPS: at 240 TPS the single boxes still show (each one with a darker edge), the higher the
+    // TPS the closer they lie, until the trail is one smooth band.
+    // No lag at any TPS: before, every box of the trail was drawn every frame with an outline (at 1000 TPS
+    // about 4000 outlined boxes per frame). Now a box that would land (almost) on the box drawn before it is
+    // left out (it would not change the picture), at most kMaxTrailDraw boxes per player are drawn, and boxes
+    // that overlap the one before get no outline (a filled box is 2 triangles, an outlined one 10).
+    constexpr size_t kMaxTrailDraw = 900;
+    std::vector<size_t> g_pick;            // reused every frame (no allocation per frame)
+    std::vector<char> g_edge;
+
     void drawTrail(CCDrawNode* n, std::deque<TrailBox> const& t) {
         if (t.empty()) return;
         auto& cfg = Cfg::get();
         float a = std::clamp(cfg.trailAlpha, 0.05f, 1.f);            // "Trail opacity" slider
-        float fillA = cfg.hitboxFill ? std::clamp(cfg.boxFillAlpha, 0.f, 1.f) * a : 0.f;
         float bw = lineW();
         float step = 0.75f / static_cast<float>(trailLimit());
         size_t n0 = t.size();
-        auto shade = [&](ccColor3B c, size_t i, float alpha) {
+        auto shade = [&](ccColor3B c, size_t i, float mul) {
             float d = static_cast<float>(n0 - i) * step;             // oldest darkest, newest almost unchanged
-            return ccColor4F{std::max(0.f, c.r / 255.f - d), std::max(0.f, c.g / 255.f - d),
-                             std::max(0.f, c.b / 255.f - d), alpha};
+            return ccColor4F{std::max(0.f, c.r / 255.f * mul - d), std::max(0.f, c.g / 255.f * mul - d),
+                             std::max(0.f, c.b / 255.f * mul - d), a};
         };
-        size_t i = 0;
-        for (auto const& b : t) {
-            ccColor3B oc = b.click == 1 ? ccColor3B{0, 255, 0} : b.click == 2 ? ccColor3B{0, 255, 255} : kPlayerCol;
-            auto o = cornersIn(b.outer, bw);
-            n->drawPolygon(o.data(), 4, shade(oc, i, fillA), bw, shade(oc, i, a));
-            ++i;
+        // which boxes to draw: always the newest one and every press / release box; the others only when they
+        // moved at least `gap` from the last drawn one (or changed size). Too many: the gap doubles.
+        float gap = 0.35f;
+        for (int pass = 0; pass < 6; ++pass) {
+            g_pick.clear();
+            g_edge.clear();
+            TrailBox const* last = nullptr;
+            for (size_t i = 0; i < n0; ++i) {
+                auto const& b = t[i];
+                float dx = last ? std::fabs(b.outer.origin.x - last->outer.origin.x) : 1e9f;
+                float dy = last ? std::fabs(b.outer.origin.y - last->outer.origin.y) : 1e9f;
+                bool resized = last && (std::fabs(b.outer.size.width - last->outer.size.width) > 0.05f ||
+                                        std::fabs(b.outer.size.height - last->outer.size.height) > 0.05f);
+                if (!last || b.click || i + 1 == n0 || resized || dx >= gap || dy >= gap) {
+                    g_pick.push_back(i);
+                    // an edge only where the boxes are spread out (low TPS): there the single ticks show
+                    g_edge.push_back(!last || b.click || resized || std::max(dx, dy) >= 1.f ? 1 : 0);
+                    last = &b;
+                }
+            }
+            if (g_pick.size() <= kMaxTrailDraw) break;
+            gap *= 2.f;
         }
-        i = 0;
-        for (auto const& b : t) {
-            auto in = cornersIn(b.inner, bw);
-            n->drawPolygon(in.data(), 4, shade(kSolidCol, i, fillA), bw, shade(kSolidCol, i, a));
-            ++i;
+        for (size_t k = 0; k < g_pick.size(); ++k) {
+            size_t i = g_pick[k];
+            auto const& b = t[i];
+            ccColor3B oc = b.click == 1 ? ccColor3B{0, 255, 0} : b.click == 2 ? ccColor3B{0, 255, 255} : kPlayerCol;
+            auto o = corners(b.outer);
+            if (g_edge[k]) n->drawPolygon(o.data(), 4, shade(oc, i, 1.f), bw, shade(oc, i, 0.6f));
+            else n->drawPolygon(o.data(), 4, shade(oc, i, 1.f), 0.f, shade(oc, i, 1.f));
+        }
+        for (size_t k = 0; k < g_pick.size(); ++k) {
+            size_t i = g_pick[k];
+            auto in = corners(t[i].inner);
+            if (g_edge[k]) n->drawPolygon(in.data(), 4, shade(kSolidCol, i, 1.f), bw, shade(kSolidCol, i, 0.6f));
+            else n->drawPolygon(in.data(), 4, shade(kSolidCol, i, 1.f), 0.f, shade(kSolidCol, i, 1.f));
         }
     }
 
@@ -677,6 +731,10 @@ void onTick(GJBaseGameLayer* pl) {
     auto& c = Cfg::get();
     if (!pl->m_player1) return;
     bool dual = pl->m_gameState.m_isDualMode;
+    // a very high TPS: only every n-th tick is stored (see trailStride); a press / release tick always is
+    int stride = trailStride();
+    bool clickTick = g_pendingClick[0] || g_pendingClick[1];
+    if (stride > 1 && !clickTick && (++g_tickNo % static_cast<unsigned>(stride)) != 0) return;
     if (c.hitborders) {
         pushCenter(g_center1, pl->m_player1);
         if (dual) pushCenter(g_center2, pl->m_player2);

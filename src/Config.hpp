@@ -67,8 +67,9 @@ struct Cfg {
 
     // ticks per second the game runs at right now (240 unless Physical TPS is on)
     float currentTps() const { return tpsBypass ? tps : 240.f; }
-    // the TPS the frames of a window are counted at ("Frames counted at", 0 = the game's TPS)
-    float frameBase() const { return frameTps > 0 ? static_cast<float>(frameTps) : currentTps(); }
+    // the TPS the frames of a window are counted at ("Frames counted at", 0 = 240). Before, 0 meant the game's
+    // TPS, so at 480 TPS every window showed twice the number; now a window is the same number at any TPS.
+    float frameBase() const { return frameTps > 0 ? static_cast<float>(frameTps) : 240.f; }
     // a length in game ticks as frames at frameBase()
     float toFrames(float ticks) const { return ticks * frameBase() / currentTps(); }
 

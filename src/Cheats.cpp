@@ -166,8 +166,11 @@ bool blockSaves() {
 namespace kt::speed {
 namespace {
     float g_lastPitch = -1.f;
-    float g_acc = 0.f;
-    constexpr int kMaxUpdates = 40;      // physics updates per rendered frame (keeps slow devices alive)
+    double g_acc = 0.0;
+    // Physics updates per rendered frame: no fixed small cap any more (TPS has no upper limit). Hooks.cpp
+    // stops a frame's updates after ~14 ms instead, so even a huge TPS never freezes the game - it then simply
+    // runs slower than real time (the device cannot do more steps per second).
+    constexpr int kMaxUpdates = 200000;
     int g_stepCount = 0;
     float g_tps = 0.f;
     std::chrono::steady_clock::time_point g_t0 = std::chrono::steady_clock::now();
@@ -202,16 +205,19 @@ void updatePitch() {
     }
 }
 
-// Physical TPS (240..1000). GD already splits every update into 1/240 s steps, so the way to change the tick
+// Physical TPS (240 and up, no upper limit). GD already splits every update into 1/240 s steps, so the way to change the tick
 // rate is to call the game's own update() several times per frame with a small fixed dt = 1/TPS (one physics
 // step each). Hooking getModifiedDelta alone breaks time-warp physics.
 // Below 240 TPS the game itself splits again into 1/240 steps, so lower values are not supported.
 int planSteps(float dt, float& step) {
-    step = 1.f / std::clamp(Cfg::get().tps, 240.f, 2000.f);
+    float tps = Cfg::get().tps;
+    if (!std::isfinite(tps)) tps = 240.f;
+    step = 1.f / std::max(tps, 240.f);
     g_acc += dt;
-    int n = static_cast<int>(g_acc / step);
-    if (n > kMaxUpdates) { n = kMaxUpdates; g_acc = 0.f; }
-    else g_acc -= n * step;
+    double want = g_acc / step;
+    if (want > kMaxUpdates) { g_acc = 0.0; return kMaxUpdates; }
+    int n = static_cast<int>(want);
+    g_acc -= n * static_cast<double>(step);
     return n;
 }
 

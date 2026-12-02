@@ -36,9 +36,9 @@ namespace {
     }
     // the window in frames (counted at the "Frames counted at" TPS) with the decimals set in Counter Settings;
     // whole frames stay a plain number
-    std::string windowText(int w, float exact) {
+    std::string windowText(int w, float exact, bool isFree = false) {
         auto& c = Cfg::get();
-        if (!counter::shownWindow(w)) return "25+";      // free input (Count every click)
+        if (isFree) return "25+";                        // free input (Count every click)
         if (exact > 0.001f) return Cfg::num(c.toFrames(exact), c.decFrames);
         float f = c.toFrames(static_cast<float>(w));
         if (std::fabs(f - std::round(f)) < 0.001f) return std::to_string(static_cast<int>(std::lround(f)));
@@ -166,7 +166,7 @@ namespace {
         // black edge outside and inside the colored ring (like the reference): a wider black ring underneath
         donut(chunk.draw, c.pos, r, thick + 2.4f, {0.f, 0.f, 0.f, 1.f});
         donut(chunk.draw, c.pos, r, thick, c4(col, 1.f));
-        label(chunk.node, windowText(c.window, c.exact), c.pos + ccp(-(r + 4.f), 0.f), c.release ? 0.3f : 0.4f, col,
+        label(chunk.node, windowText(c.window, c.exact, c.isFree), c.pos + ccp(-(r + 4.f), 0.f), c.release ? 0.3f : 0.4f, col,
               {1.f, 0.5f});
         // multi-press: its label above the ring
         auto m = multiText(c);
@@ -244,7 +244,7 @@ namespace {
         std::string text;
         auto m = multiText(c);
         if (!m.empty()) text += m + "\n";
-        text += (c.release ? "release " : "") + windowText(c.window, c.exact) + "f\n";
+        text += (c.release ? "release " : "") + windowText(c.window, c.exact, c.isFree) + "f\n";
         if (c.isFree) {
             // 25+ frames: a free input, any refresh rate hits it
             text += "free input";
@@ -384,10 +384,10 @@ namespace {
         std::vector<int> counts(cfg.bands.size(), 0);
         int total = 0, shown = 0, avgN = 0;
         float sum = 0.f;
-        auto add = [&](int w, float exact) {
+        auto add = [&](int w, float exact, bool isFree) {
             ++shown;
             // the average in frames (with decimals when known); free inputs (25+) have no real size: left out
-            if (counter::shownWindow(w)) {
+            if (!isFree) {
                 sum += cfg.toFrames(exact > 0.001f ? exact : static_cast<float>(w));
                 ++avgN;
             }
@@ -396,20 +396,21 @@ namespace {
         };
         for (auto& r : counter::results()) {
             // 25+ frame windows (free inputs): counted with "Count every click", else left out like the reference
-            bool pressFree = r.counted && !counter::listedWindow(r.window());
-            bool relFree = r.relCounted && !counter::listedWindow(r.relWindow());
+            bool pressFree = r.counted && !counter::listed(r.shown());
+            bool relFree = r.relCounted && !counter::listed(r.relShown());
             if (!pressFree) ++total;
             if (r.relFrame >= 0 && !relFree) ++total;
             if (counting) {                 // while counting: every window finished so far
-                auto ex = [](int w, float e) { return counter::shownWindow(w) ? counter::cbf(e) : -1.f; };
-                if (r.counted && !pressFree) add(r.window(), ex(r.window(), r.exactWindow()));
-                if (r.relCounted && r.relFrame >= 0 && !relFree) add(r.relWindow(), ex(r.relWindow(), r.exactRelWindow()));
+                if (r.counted && !pressFree)
+                    add(r.window(), r.shown() ? counter::cbf(r.exactWindow()) : -1.f, !r.shown());
+                if (r.relCounted && r.relFrame >= 0 && !relFree)
+                    add(r.relWindow(), r.relShown() ? counter::cbf(r.exactRelWindow()) : -1.f, !r.relShown());
             }
         }
         if (!counting) {                    // while playing: only what you have reached in this attempt
             auto& all = counter::cues();
             size_t n = std::min(counter::cueCursor(), all.size());
-            for (size_t i = 0; i < n; ++i) add(all[i].window, all[i].exact);
+            for (size_t i = 0; i < n; ++i) add(all[i].window, all[i].exact, all[i].isFree);
         }
 
         for (size_t row = 0; row < g_statNum.size() && row < g_statBand.size(); ++row) {

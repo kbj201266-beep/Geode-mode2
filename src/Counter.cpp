@@ -53,6 +53,8 @@ namespace {
     // search up to 24 frames each way, but stop as soon as the window reaches 25 (25+ is not shown): every
     // window of 24 frames or less is measured exactly. Before, at most 12 each way: windows above 12 were cut.
     constexpr int kMaxSide = kMaxShownWindow;
+    // TPS has no upper limit any more (before: 2000). This only keeps the numbers inside an int.
+    constexpr int kMaxTps = 1000000000;
     constexpr float kNoPos = -1e9f;
     constexpr size_t kMaxLines = 16;     // trial lines kept on screen for the current click
     constexpr int kCalib[3] = {0, 1, -1};   // frame offsets tried when the control run from a checkpoint fails
@@ -102,6 +104,7 @@ namespace {
         int multiGapUsed = -1;               // the multi-press gap the cues were marked with
         int cueKeyUsed = -1;                 // CBF Count / Count every click the cues were built with
         int approx = 0;                      // clicks counted against the unchanged run's own end (see finish)
+        int unit = 1;                        // ticks per counted frame (replay TPS / 240), see Result::unit
         size_t cueCursor = 0;                // cues already reached in this attempt
         int lastCue = -1;
         std::vector<int> downToClick;        // macro index -> click index (-1 = not a click press)
@@ -372,7 +375,9 @@ namespace {
     // overlay can show the label set for it ("2x", "3x" ...). All presses of the replay count, also the ones whose
     // window is not shown.
     void markMulti(std::vector<Cue>& v) {
-        int gap = std::clamp(Cfg::get().multiGap, 0, 24);
+        // the gap is in 240 TPS frames: in ticks at the replay's TPS
+        int unit = std::max(1, static_cast<int>(std::lround(std::clamp(s.replayTps, 240, kMaxTps) / 240.0)));
+        int gap = std::clamp(Cfg::get().multiGap, 0, 24) * unit;
         std::vector<int> fr;
         for (auto& in : s.macro) if (in.down) fr.push_back(in.frame);
         std::sort(fr.begin(), fr.end());
@@ -402,19 +407,21 @@ namespace {
             // early / late edges with decimals: whole frames + the measured part of the next frame
             bool dec = Cfg::get().preciseCount;
             auto edge = [dec](int whole, float frac) { return dec && frac >= 0.f ? static_cast<float>(whole) + frac : -1.f; };
-            auto make = [&](int frame, int w, bool rel, CCPoint pos, float exact, float e, float l) {
+            auto make = [&](int frame, int w, bool shown, bool rel, CCPoint pos, float exact, float e, float l) {
                 Cue c{frame, w, rel, pos, cbf(exact), e, l};
-                if (!shownWindow(w)) {          // free input: no decimals, no edges
+                if (!shown) {                   // free input: no decimals, no edges
                     c.isFree = true;
                     c.exact = c.earlyEdge = c.lateEdge = -1.f;
                 }
                 out.push_back(c);
             };
-            if (r.counted && listedWindow(r.window()))
-                make(r.frame, r.window(), false, i < s.clickPos.size() ? s.clickPos[i] : CCPoint(kNoPos, kNoPos),
+            if (r.counted && listed(r.shown()))
+                make(r.frame, r.window(), r.shown(), false,
+                     i < s.clickPos.size() ? s.clickPos[i] : CCPoint(kNoPos, kNoPos),
                      r.exactWindow(), edge(r.early, r.earlyFrac), edge(r.late, r.lateFrac));
-            if (r.relCounted && r.relFrame >= 0 && listedWindow(r.relWindow()))
-                make(r.relFrame, r.relWindow(), true, i < s.relPos.size() ? s.relPos[i] : CCPoint(kNoPos, kNoPos),
+            if (r.relCounted && r.relFrame >= 0 && listed(r.relShown()))
+                make(r.relFrame, r.relWindow(), r.relShown(), true,
+                     i < s.relPos.size() ? s.relPos[i] : CCPoint(kNoPos, kNoPos),
                      r.exactRelWindow(), edge(r.relEarly, r.relEarlyFrac), edge(r.relLate, r.relLateFrac));
         }
         markMulti(out);
@@ -517,15 +524,21 @@ namespace {
             o << fb;
         }
         o << '\n';
+        // 12: ticks per counted frame the results were counted with (files without it: 1)
+        o << (s.results.empty() ? 1 : s.results[0].unit) << '\n';
         return o.str();
     }
 
-    int currentTpsInt() { return static_cast<int>(std::lround(Cfg::get().currentTps())); }
+    int currentTpsInt() {
+        double t = Cfg::get().currentTps();
+        if (!std::isfinite(t)) return 240;
+        return static_cast<int>(std::lround(std::clamp(t, 240.0, static_cast<double>(kMaxTps))));
+    }
 
     // counting / playback run at the TPS the replay was recorded at (a window of 3 ticks at 360 TPS is not the
     // same as 3 ticks at 240 TPS). Returns a short note when the TPS was switched.
     std::string applyReplayTps() {
-        int want = std::clamp(s.replayTps, 240, 2000);
+        int want = std::clamp(s.replayTps, 240, kMaxTps);
         if (want == currentTpsInt()) return "";
         auto& c = Cfg::get();
         c.tpsBypass = want != 240;
@@ -543,7 +556,7 @@ namespace {
             else if (ch != '\r') cur += ch;
         }
         if (!cur.empty()) lines.push_back(cur);
-        while (lines.size() < 11) lines.emplace_back();
+        while (lines.size() < 12) lines.emplace_back();
         // older files count frames with GD's progress counter (2 per tick): halve them. Their window results
         // were measured in half ticks and are wrong, so they are dropped - count the replay again.
         bool oldUnits = lines[9] != "ticks";
@@ -583,7 +596,7 @@ namespace {
         s.replayTps = 240;
         if (!lines[7].empty()) {
             int t = 0;
-            if (std::sscanf(lines[7].c_str(), "%d", &t) == 1 && t >= 240 && t <= 2000) s.replayTps = t;
+            if (std::sscanf(lines[7].c_str(), "%d", &t) == 1 && t >= 240 && t <= kMaxTps) s.replayTps = t;
         }
 
         s.macro.clear();
@@ -655,6 +668,13 @@ namespace {
                 ++idx;
                 pos = end + 1;
             }
+        }
+        // ticks per counted frame (line 12; older files counted in single ticks)
+        {
+            int u = 1;
+            if (!lines[11].empty() && std::sscanf(lines[11].c_str(), "%d", &u) != 1) u = 1;
+            u = std::clamp(u, 1, kMaxTps / 240);
+            for (auto& res : s.results) res.unit = u;
         }
         buildCues();
         syncTrial();
@@ -855,7 +875,8 @@ namespace {
         bool early = side == RefDownEarly || side == RefRelEarly;
         int edge = side == RefDownEarly ? r.early : side == RefDownLate ? r.late
                  : side == RefRelEarly ? r.relEarly : r.relLate;
-        double shift = (early ? -1.0 : 1.0) * (edge + static_cast<double>(s.refMid));
+        // the edge lies between the last step that worked and the next one (one unit of ticks further)
+        double shift = (early ? -1.0 : 1.0) * (edge + static_cast<double>(s.refMid) * s.unit);
         std::vector<int> moved;
         bool pressOnly = !relOnly && c.rel >= 0 && pressAlone(click);
         if (relOnly) {
@@ -931,7 +952,7 @@ namespace {
                           s.macro[c.rel].frame >= c.nextPress - 1;
         if (c.rel >= 0 && !relPastEnd && s.k < static_cast<int>(s.relMatters.size()) && s.relMatters[s.k]) {
             s.dir = RelEarly;
-            s.off = -1;
+            s.off = -s.unit;
             s.sideDied = false;
         } else {
             advanceClick();
@@ -974,7 +995,7 @@ namespace {
             case DownEarly:
                 if (startRefine(RefDownEarly)) break;
                 [[fallthrough]];
-            case RefDownEarly: s.dir = DownLate; s.off = 1; s.sideDied = false; break;
+            case RefDownEarly: s.dir = DownLate; s.off = s.unit; s.sideDied = false; break;
             case DownLate:
                 if (startRefine(RefDownLate)) break;
                 [[fallthrough]];
@@ -982,7 +1003,7 @@ namespace {
             case RelEarly:
                 if (startRefine(RefRelEarly)) break;
                 [[fallthrough]];
-            case RefRelEarly: s.dir = RelLate; s.off = 1; s.sideDied = false; break;
+            case RefRelEarly: s.dir = RelLate; s.off = s.unit; s.sideDied = false; break;
             case RelLate:
                 if (startRefine(RefRelLate)) break;
                 [[fallthrough]];
@@ -999,7 +1020,7 @@ namespace {
             return;
         }
         // the edge lies between refLo and refHi (1/1024 frame apart): take the middle
-        fracOf(s.results[s.k], s.dir) = (s.refLo + s.refHi) * 0.5f;
+        fracOf(s.results[s.k], s.dir) = (s.refLo + s.refHi) * 0.5f * static_cast<float>(s.unit);   // in ticks
         nextSide();
     }
 
@@ -1140,7 +1161,7 @@ namespace {
                     s.notes[s.k] = "restart";
                 }
                 s.dir = DownEarly;
-                s.off = -1;
+                s.off = -s.unit;
                 s.sideDied = false;
             } else if (st == -1 && s.calibIdx + 1 < 3) {
                 ++s.calibIdx;                // try the checkpoint again with another frame offset
@@ -1166,7 +1187,7 @@ namespace {
                     // (a release at or past the end of the unchanged run cannot be measured: see finishPress)
                     s.notes[s.k] = "restart, until the unchanged run ends" + died;
                     s.dir = DownEarly;
-                    s.off = -1;
+                    s.off = -s.unit;
                     s.sideDied = false;
                 } else {
                     st = 3;
@@ -1217,12 +1238,12 @@ namespace {
             auto& r = s.results[s.k];
             if (ok) {
                 switch (s.dir) {
-                    case DownEarly: r.early++; break;
-                    case DownLate: r.late++; break;
-                    case RelEarly: r.relEarly++; break;
-                    default: r.relLate++; break;
+                    case DownEarly: r.early += s.unit; break;
+                    case DownLate: r.late += s.unit; break;
+                    case RelEarly: r.relEarly += s.unit; break;
+                    default: r.relLate += s.unit; break;
                 }
-                bool over = s.dir <= DownLate ? !shownWindow(r.window()) : !shownWindow(r.relWindow());
+                bool over = s.dir <= DownLate ? !r.shown() : !r.relShown();
                 if (over) {
                     // 25 frames or more: a free input, its exact size does not matter (it is not shown).
                     // Skip the rest of this window (the other side too) - saves a lot of counting time.
@@ -1230,8 +1251,8 @@ namespace {
                     else if (s.dir == RelEarly) s.dir = RelLate;
                     nextSide();
                 } else {
-                    s.off += (s.dir % 2 == 0) ? -1 : 1;
-                    if (std::abs(s.off) > kMaxSide) nextSide();
+                    s.off += (s.dir % 2 == 0) ? -s.unit : s.unit;
+                    if (std::abs(s.off) > kMaxSide * s.unit) nextSide();
                 }
             } else {
                 s.sideDied = true;           // a real edge: it can be measured with decimals
@@ -1748,6 +1769,10 @@ std::string startCounting() {
         log::info("[counter] count: replay \"{}\" has {} inputs but no clicks", currentName(), s.macro.size());
         return s.msg;
     }
+    // inputs are moved in steps of one 240 TPS frame (2 ticks at 480 TPS ...): the same number of runs and
+    // the same frame numbers as at 240 TPS; CBF Count then finds the edge between two steps to the decimal
+    s.unit = std::max(1, static_cast<int>(std::lround(std::clamp(s.replayTps, 240, kMaxTps) / 240.0)));
+    for (auto& r : s.results) r.unit = s.unit;
     s.armed = s.recording = false;
     s.cues.clear();
     s.cueCursor = 0;
@@ -1763,7 +1788,7 @@ std::string startCounting() {
     s.relMatters.assign(nc, 0);
     for (size_t i = 0; i < nc; ++i) {
         int down = s.clicks[i].down;
-        int cpf = std::max(0, s.macro[down].frame - kMaxSide - 2);
+        int cpf = std::max(0, s.macro[down].frame - kMaxSide * s.unit - 2);
         // never respawn while the button is still held from the previous click (a respawn forgets the hold):
         // move the checkpoint after that click's release
         for (int j = down - 1; j >= 0; --j) {
@@ -1862,7 +1887,7 @@ std::string summaryText() {
     std::vector<size_t> idx;
     float sum = 0.f;
     for (size_t i = 0; i < s.results.size(); ++i) {
-        if (!s.results[i].counted || !shownWindow(s.results[i].window())) continue;
+        if (!s.results[i].counted || !s.results[i].shown()) continue;
         idx.push_back(i);
         sum += s.results[i].window();
     }
@@ -1900,13 +1925,13 @@ std::string infoText() {
             return fmt::format(" = {:.3f}f{}, {:.3f} ms, {:.1f} Hz", v, edges, v * 1000.f / tpsNow, tpsNow / v);
         };
         if (r.counted) {
-            if (shownWindow(r.window()))
+            if (r.shown())
                 o << "  click " << r.window() << "f (-" << r.early << " / +" << r.late << ")"
                   << dec(cbf(r.exactWindow()), r.early, r.earlyFrac, r.late, r.lateFrac);
             else o << "  click 25f+ (free)";
         }
         if (r.relCounted) {
-            if (shownWindow(r.relWindow()))
+            if (r.relShown())
                 o << "  release " << r.relWindow() << "f (-" << r.relEarly << " / +" << r.relLate << ")"
                   << dec(cbf(r.exactRelWindow()), r.relEarly, r.relEarlyFrac, r.relLate, r.relLateFrac);
             else o << "  release 25f+ (free)";

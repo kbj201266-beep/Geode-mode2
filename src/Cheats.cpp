@@ -174,6 +174,7 @@ namespace {
     int g_stepCount = 0;
     float g_tps = 0.f;
     std::chrono::steady_clock::time_point g_t0 = std::chrono::steady_clock::now();
+    bool g_levelStarted = false;     // the level has started (startGame ran), set by Hooks.cpp
 
     float userSpeed() {
         auto& c = Cfg::get();
@@ -182,10 +183,17 @@ namespace {
 
     // The speedhack only acts while a level is really being played: not in menus, not while paused,
     // not on the level-complete screen, and not while you are dead - the death effect and the wait until the
-    // respawn run at normal speed.
+    // respawn run at normal speed. Also at normal speed:
+    //  - the screen when you enter a level: the scene change (fade) and the level loading / waiting to start
+    //    (before, the speedhack already applied there, so entering a level was slow or fast with it)
+    //  - a reset (R, restart, respawn): until the level runs again (GD's short pause after every reset)
     float levelSpeed() {
         auto pl = PlayLayer::get();
         if (!pl || pl->m_isPaused || pl->m_hasCompletedLevel || pl->m_levelEndAnimationStarted) return 1.f;
+        auto scene = CCDirector::get()->getRunningScene();
+        if (!scene || typeinfo_cast<CCTransitionScene*>(scene)) return 1.f;     // entering / leaving: fade
+        if (!(g_levelStarted || pl->m_started)) return 1.f;                      // loading / waiting to start
+        if (pl->m_resumeTimer > 0) return 1.f;                                   // just reset (R, restart)
         if ((pl->m_player1 && pl->m_player1->m_isDead) || (pl->m_player2 && pl->m_player2->m_isDead)) return 1.f;
         return userSpeed();
     }
@@ -194,6 +202,8 @@ namespace {
 // Speedhack = every frame's delta time is multiplied (CCScheduler::update hook in Hooks.cpp). Reapplied every
 // frame, so it keeps working after GD resets things, and combines with the counting speed.
 float factor() { return levelSpeed() * counter::speedFactor(); }
+
+void levelStarted(bool started) { g_levelStarted = started; }
 
 void updatePitch() {
     float p = levelSpeed();
@@ -205,10 +215,9 @@ void updatePitch() {
     }
 }
 
-// Physical TPS (240 and up, no upper limit). GD already splits every update into 1/240 s steps, so the way to change the tick
-// rate is to call the game's own update() several times per frame with a small fixed dt = 1/TPS (one physics
-// step each). Hooking getModifiedDelta alone breaks time-warp physics.
-// Below 240 TPS the game itself splits again into 1/240 steps, so lower values are not supported.
+// Old Physical TPS planner - NOT used any more. It called update() several times per frame with dt = 1/TPS, but
+// GD rounds every update to whole 1/240 s ticks, so the physics stayed at 240 TPS. Physical TPS now lives in
+// Hooks.cpp (GJBaseGameLayer::update / getModifiedDelta): one update per tick, each exactly one step of 1/TPS.
 int planSteps(float dt, float& step) {
     float tps = Cfg::get().tps;
     if (!std::isfinite(tps)) tps = 240.f;

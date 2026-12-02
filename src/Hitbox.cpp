@@ -30,8 +30,6 @@ namespace {
     struct TrailBox {
         CCRect outer, inner;
         uint8_t click;                 // 0 nothing, 1 a press started on this tick, 2 a release
-        bool hasRot = false;           // the player's rotated box at this tick (drawn dark red, like Player hitbox)
-        CCPoint rot[4];
     };
     std::deque<TrailBox> g_trail1, g_trail2;
     uint8_t g_pendingClick[2] = {0, 0};   // press / release that the next trail box of player 1 / 2 gets
@@ -638,17 +636,16 @@ namespace {
         poly(n, cornersIn(playerInner(p), lineW()), kSolidCol, false, alpha);
     }
 
-    // Trail = the PLAYER HITBOX of every physics tick, drawn exactly like "Player hitbox": hollow outlines
-    // (the rotated box dark red, the box red - a press tick green, a release tick cyan - and the inner 30% box
-    // blue), filled only when "Fill hitboxes" is on. Before (v1.10.4) every box was a filled square that covered
-    // the player; now they are open boxes again, one per tick. Older boxes get darker: up to 0.75 is taken off
-    // each color channel for the oldest of a full trail.
+    // Trail = the player hitbox of every physics tick as hollow outlines: the box red (a press tick green, a
+    // release tick cyan) and the inner 30% box blue, filled only when "Fill hitboxes" is on. The dark red rotated
+    // box belongs to the player only (Player hitbox), it is not left in the trail (v1.10.6 drew it behind every
+    // trail box). Older boxes get darker: up to 0.75 is taken off each color channel for the oldest of a full
+    // trail.
     // It follows the TPS: at 240 TPS the single boxes show, the higher the TPS the closer they lie.
     // No lag at any TPS: a box that would land (almost) on the box drawn before it is left out (it would not
     // change the picture), and at most kMaxTrailDraw boxes per player are drawn.
     constexpr size_t kMaxTrailDraw = 900;
     std::vector<size_t> g_pick;            // reused every frame (no allocation per frame)
-    std::vector<char> g_edge;
 
     void drawTrail(CCDrawNode* n, std::deque<TrailBox> const& t) {
         if (t.empty()) return;
@@ -673,7 +670,6 @@ namespace {
         float gap = 0.35f;
         for (int pass = 0; pass < 6; ++pass) {
             g_pick.clear();
-            g_edge.clear();
             TrailBox const* last = nullptr;
             for (size_t i = 0; i < n0; ++i) {
                 auto const& b = t[i];
@@ -683,19 +679,13 @@ namespace {
                                         std::fabs(b.outer.size.height - last->outer.size.height) > 0.05f);
                 if (!last || b.click || i + 1 == n0 || resized || dx >= gap || dy >= gap) {
                     g_pick.push_back(i);
-                    // an edge only where the boxes are spread out (low TPS): there the single ticks show
-                    g_edge.push_back(!last || b.click || resized || std::max(dx, dy) >= 1.f ? 1 : 0);
                     last = &b;
                 }
             }
             if (g_pick.size() <= kMaxTrailDraw) break;
             gap *= 2.f;
         }
-        // the same order as the player hitbox: rotated box, box, inner box on top
-        for (size_t i : g_pick) {
-            auto const& b = t[i];
-            if (b.hasRot) box(std::vector<CCPoint>(b.rot, b.rot + 4), kPlayerRotCol, i);
-        }
+        // the boxes first, the inner boxes on top
         for (size_t i : g_pick) {
             auto const& b = t[i];
             ccColor3B oc = b.click == 1 ? ccColor3B{0, 255, 0} : b.click == 2 ? ccColor3B{0, 255, 255} : kPlayerCol;
@@ -708,14 +698,7 @@ namespace {
         if (!p || p->m_isDead) return;          // a dead player has no hitbox
         auto outer = playerOuter(p);
         if (!sanePlayerBox(outer)) return;
-        TrailBox b{outer, playerInner(p), click};
-        // the rotated box too (like Player hitbox), when the player has one
-        if (p->m_orientedBox) {
-            auto& c = p->m_orientedBox->m_corners;
-            b.hasRot = true;
-            for (int k = 0; k < 4; ++k) b.rot[k] = c[k];
-        }
-        t.push_back(b);
+        t.push_back({outer, playerInner(p), click});
         click = 0;
         // "Trail length (ticks)": how many ticks are kept (480 = 2 s at 240 TPS, like QOLMod)
         int limit = trailLimit();

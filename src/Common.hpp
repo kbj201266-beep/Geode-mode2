@@ -98,8 +98,9 @@ namespace safe {
 
 namespace speed {
     float factor();            // total time scale: speedhack * counting speed (used by the scheduler hook)
+    void levelStarted(bool);   // the level started (startGame) / is loading or left: speedhack only after the start
     void updatePitch();        // music pitch follows the speedhack
-    int planSteps(float dt, float& step);   // physical TPS: how many physics updates of `step` seconds to run
+    int planSteps(float dt, float& step);   // (old Physical TPS planner, not used: Hooks.cpp steps per tick)
     void onStep();             // counts physics steps for the TPS readout
     float measuredTps();
 }
@@ -290,7 +291,7 @@ namespace hud {
 namespace ui {
     void open();                 // opens the toolkit menu
     bool isOpen();
-    void wheel(float y);         // mouse wheel while the menu is open: scrolls the Window counter tab
+    void wheel(float y);         // mouse wheel while the menu is open: scrolls the open tab
     void spawnButton();          // creates the floating, draggable menu button (shown in every scene)
     void refreshButton();        // re-applies size after the slider changed
     cocos2d::CCSprite* modSprite(char const* name);   // one of this mod's own images

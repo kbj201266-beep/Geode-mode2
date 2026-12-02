@@ -22,7 +22,9 @@
 #include <Geode/modify/GameManager.hpp>
 #include <Geode/modify/EditorUI.hpp>
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <optional>
 
 using namespace geode::prelude;
@@ -82,6 +84,14 @@ namespace {
     // counter stopped with "the game ran no physics steps").
     double g_deltaScale = 0.0, g_sumR = 0.0, g_sumDt = 0.0;
     int g_forcedIdle = 0;     // exact-time updates in a row that ran no step (with the resume timer done)
+    // Physical TPS: > 0 while update() runs ONE physics step of exactly this many seconds (see getModifiedDelta)
+    double g_tpsStep = 0.0;
+    double g_tpsAcc = 0.0;    // real time that has not been stepped yet (Physical TPS)
+
+    // one game tick at 240 TPS in GD's time (shorter inside a time warp below 1)
+    double vanillaTick(GJBaseGameLayer* l) {
+        return (1.0 / 240.0) * std::clamp(static_cast<double>(l->m_gameState.m_timeWarp), 0.05, 1.0);
+    }
     int g_idleBursts = 0;     // counting bursts in a row that ran no physics step
     int g_warnIn = -1;        // fallback frames for the warning if the level start could not be held
     bool g_warnPending = false;   // someone else's level: the warning comes before the level starts
@@ -103,6 +113,7 @@ namespace {
 
     // everything that holds pointers into a level lets go of them while that level still exists
     void leaveLevel() {
+        kt::speed::levelStarted(false);
         kt::counter::onLevelExit();
         kt::path::reset();        // releases the pathfinder dummy while its level is still alive
         kt::hitbox::enter();
@@ -130,6 +141,7 @@ namespace {
         }
         ~LevelGuard() override {
             if (!m_owner || g_ready != m_owner) return;
+            kt::speed::levelStarted(false);
             kt::counter::onLevelExit();
             kt::path::forget();       // never touch the dummy: its level is being destroyed right now
             kt::hitbox::enter();
@@ -161,6 +173,7 @@ class $modify(KtPlayLayer, PlayLayer) {
 
     void setupHasCompleted() {
         PlayLayer::setupHasCompleted();
+        kt::speed::levelStarted(false);    // speedhack only once the level has started (see startGame)
         kt::hitbox::enter();
         kt::path::reset();
         kt::view::reset();
@@ -194,6 +207,7 @@ class $modify(KtPlayLayer, PlayLayer) {
             }
         }
         PlayLayer::startGame();
+        kt::speed::levelStarted(true);     // from now on the speedhack acts (the entering screen ran at 1x)
     }
 
     void onQuit() {
@@ -336,19 +350,33 @@ class $modify(KtBaseLayer, GJBaseGameLayer) {
         (void)self.setHookPriority("GJBaseGameLayer::getModifiedDelta", Priority::First);
     }
 
-    // GD rounds the time of every update to whole ticks (and keeps the rest for later). The counter's decimal
-    // runs need steps of an exact length, so while they run this returns exactly the asked time.
+    // GD rounds the time of every update to whole 1/240 s ticks (and keeps the rest for later), and update() runs
+    // round(time * 240) steps of that time. Exact steps are needed by the counter's decimal runs and by Physical
+    // TPS, so while they run this returns exactly the asked time.
     double getModifiedDelta(float dt) {
         if (g_forcedDelta > 0.0) {
-            // The game's own function must still run: it also sets up how many steps update() runs (before,
-            // only the time was returned, the step count stayed 0 and no step ran). It runs on the asked time
-            // with the carried-over remainder cleared (so it plans exactly round(asked / tick) steps, here 1 for
-            // a split step), then the remainder is put back and the EXACT asked time is returned as the length.
+            // The game's own function must still run: it also sets up the step (resume timer, step planning).
+            // It runs with the carried-over remainder cleared on at least one 240 TPS tick, so it plans
+            // round(asked / tick) steps and never 0 (a split step shorter than half a tick planned 0 before), then
+            // the remainder is put back and the EXACT asked time is returned as the length.
             double saved = m_extraDelta;
             m_extraDelta = 0.0;
-            (void)GJBaseGameLayer::getModifiedDelta(static_cast<float>(g_forcedDelta));
+            (void)GJBaseGameLayer::getModifiedDelta(static_cast<float>(std::max(g_forcedDelta, vanillaTick(this))));
             m_extraDelta = saved;
             return g_forcedDelta * (g_deltaScale > 0.0 ? g_deltaScale : 1.0);
+        }
+        if (g_tpsStep > 0.0) {
+            // Physical TPS. Before, the game rounded every short update to whole 1/240 s ticks: at 1000 TPS most
+            // updates became 0 and the rest 1/240 s, so the physics stayed at 240 TPS (Physical TPS did nothing).
+            // Now the game's own function still runs on one 240 TPS tick (resume timer, planning ONE step), the
+            // carried-over time stays as it was, and the step is exactly one tick of your TPS. During GD's short
+            // pause after a respawn (resume timer) no physics run, like in the normal game.
+            bool resuming = m_resumeTimer > 0;
+            double saved = m_extraDelta;
+            m_extraDelta = 0.0;
+            (void)GJBaseGameLayer::getModifiedDelta(static_cast<float>(vanillaTick(this)));
+            m_extraDelta = saved;
+            return resuming ? 0.0 : g_tpsStep;
         }
         double r = GJBaseGameLayer::getModifiedDelta(dt);
         // learn what the game returns per second of real time (normal play, not while forcing)
@@ -399,12 +427,27 @@ class $modify(KtBaseLayer, GJBaseGameLayer) {
         if (button == 1 && !g_fastForward && (ktIsLevel() || ktIsEditor())) kt::hitbox::onClick(this, down, isPlayer1);
     }
 
-    // Window counter: as many game steps per rendered frame as fit into ~14 ms. Each run that finishes is
+    // Physical TPS: one physics step of exactly one tick of `tps` (see getModifiedDelta)
+    void tpsTick(double tps) {
+        g_tpsStep = std::clamp(static_cast<double>(m_gameState.m_timeWarp), 0.05, 1.0) / tps;
+        GJBaseGameLayer::update(static_cast<float>(g_tpsStep));
+        g_tpsStep = 0.0;
+    }
+
+    // the TPS you set (Physical TPS), never below 240
+    static double userTps() {
+        auto& c = Cfg::get();
+        double t = std::isfinite(c.tps) ? static_cast<double>(c.tps) : 240.0;
+        return std::max(240.0, t);
+    }
+
+    // Window counter: as many game steps per rendered frame as fit into ~24 ms. Each run that finishes is
     // followed by the respawn for the next one right inside the burst, so dozens of runs fit in one frame.
     void countBurst(PlayLayer* pl) {
         auto& c = Cfg::get();
         bool bypass = c.tpsBypass && c.tps >= 241.f;
-        float dt = bypass ? 1.f / c.tps : 1.f / 60.f;       // 1 tick (custom TPS) or 4 ticks (240 TPS) per call
+        double tps = bypass ? userTps() : 240.0;
+        float dt = 1.f / 60.f;                              // 240 TPS: 4 ticks per call
         auto t0 = std::chrono::steady_clock::now();
         int stepsBefore = g_steps;
         {
@@ -431,16 +474,23 @@ class $modify(KtBaseLayer, GJBaseGameLayer) {
                 }
                 if (plan.kind == kt::counter::StepPlan::Ticks) {
                     int before = g_steps;
-                    g_forcedDelta = plan.ticks * tick;
-                    GJBaseGameLayer::update(static_cast<float>(g_forcedDelta));
-                    g_forcedDelta = 0.0;
+                    // GD plans its steps for 240 TPS: at a higher TPS one update() may only run ONE tick, so
+                    // the ticks are run one by one
+                    int reps = bypass ? std::max(1, plan.ticks) : 1;
+                    double each = bypass ? tick : plan.ticks * tick;
+                    for (int r = 0; r < reps; ++r) {
+                        g_forcedDelta = each;
+                        GJBaseGameLayer::update(static_cast<float>(each));
+                        g_forcedDelta = 0.0;
+                    }
                     if (g_steps == before) {
                         // no step although the timer was done: give it a few more tries before giving up
                         if (++g_forcedIdle > 30) {
                             kt::counter::refineUnsupported(g_deltaScale);
                             g_forcedIdle = 0;
                         }
-                        GJBaseGameLayer::update(dt);
+                        if (bypass) tpsTick(tps);
+                        else GJBaseGameLayer::update(dt);
                     } else {
                         g_forcedIdle = 0;
                     }
@@ -458,6 +508,8 @@ class $modify(KtBaseLayer, GJBaseGameLayer) {
                     GJBaseGameLayer::update(static_cast<float>(g_forcedDelta));
                     g_forcedDelta = 0.0;
                     kt::counter::splitDone(this, plan, stepsA, g_fullSteps - s1, x0, x1);
+                } else if (bypass) {
+                    tpsTick(tps);                            // one real tick of your TPS
                 } else {
                     GJBaseGameLayer::update(dt);
                 }
@@ -483,7 +535,8 @@ class $modify(KtBaseLayer, GJBaseGameLayer) {
         kt::hud::update(pl);
     }
 
-    // Physical TPS: run the game's own update() several times with dt = 1 / TPS (see Cheats.cpp).
+    // Physical TPS: the game's own update() runs once per tick of your TPS, each time exactly ONE physics step of
+    // 1 / TPS seconds (getModifiedDelta above). Inside a time warp the ticks get shorter like in the normal game.
     void update(float dt) {
         auto& c = Cfg::get();
         auto pl = PlayLayer::get();
@@ -500,17 +553,32 @@ class $modify(KtBaseLayer, GJBaseGameLayer) {
             kt::counter::abortCounting("Stopped - the level was not ready for counting, try again");
         }
         if (!c.tpsBypass || c.tps < 241.f || !mine) {
+            g_tpsAcc = 0.0;
             GJBaseGameLayer::update(dt);
             return;
         }
-        float step = 0.f;
-        int n = kt::speed::planSteps(dt, step);
-        // TPS has no upper limit: run the steps, but never more than ~14 ms per frame. If the device cannot do
+        // GD's short pause after a respawn / resume (no physics for a few frames): exactly like the game
+        if (m_resumeTimer > 0) {
+            g_tpsAcc = 0.0;
+            GJBaseGameLayer::update(dt);
+            return;
+        }
+        double tps = userTps();
+        // real time to step (never more than 1/4 s at once, e.g. after a hitch)
+        g_tpsAcc = std::min(g_tpsAcc + std::max(0.0, static_cast<double>(dt)), 0.25);
+        // TPS has no upper limit: run the ticks, but never more than ~14 ms per frame. If the device cannot do
         // all of them, the rest is dropped (the game runs slower than real time instead of freezing).
         auto t0 = std::chrono::steady_clock::now();
-        for (int i = 0; i < n; ++i) {
-            GJBaseGameLayer::update(step);
-            if ((i & 15) == 15 && std::chrono::steady_clock::now() - t0 > std::chrono::milliseconds(14)) break;
+        for (int n = 1;; ++n) {
+            double tick = std::clamp(static_cast<double>(m_gameState.m_timeWarp), 0.05, 1.0) / tps;
+            if (g_tpsAcc + 1e-12 < tick) break;
+            g_tpsAcc -= tick;
+            tpsTick(tps);
+            if (PlayLayer::get() != pl) break;      // the level was left inside the loop
+            if ((n & 15) == 0 && std::chrono::steady_clock::now() - t0 > std::chrono::milliseconds(14)) {
+                g_tpsAcc = 0.0;
+                break;
+            }
         }
     }
 };

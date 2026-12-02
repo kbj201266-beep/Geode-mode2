@@ -535,12 +535,30 @@ namespace {
         return static_cast<int>(std::lround(std::clamp(t, 240.0, static_cast<double>(kMaxTps))));
     }
 
+    // Your own Physical TPS settings from before a count / the bot switched to the replay's TPS. They come back
+    // when you stop the count, switch the bot off or leave the level. Before, the replay's TPS simply stayed, so
+    // Physical TPS seemed to switch itself off (or to another value) after every count.
+    struct UserTps { bool saved = false; bool bypass = false; float tps = 240.f; };
+    UserTps g_userTps;
+    void restoreUserTps() {
+        if (!g_userTps.saved) return;
+        g_userTps.saved = false;
+        auto& c = Cfg::get();
+        if (c.tpsBypass == g_userTps.bypass && c.tps == g_userTps.tps) return;
+        c.tpsBypass = g_userTps.bypass;
+        c.tps = g_userTps.tps;
+        c.save();
+        log::info("[counter] TPS back to your own setting ({}, {})", g_userTps.bypass ? "Physical TPS on" : "off",
+                  g_userTps.tps);
+    }
+
     // counting / playback run at the TPS the replay was recorded at (a window of 3 ticks at 360 TPS is not the
     // same as 3 ticks at 240 TPS). Returns a short note when the TPS was switched.
     std::string applyReplayTps() {
         int want = std::clamp(s.replayTps, 240, kMaxTps);
         if (want == currentTpsInt()) return "";
         auto& c = Cfg::get();
+        if (!g_userTps.saved) g_userTps = {true, c.tpsBypass, c.tps};     // given back later (restoreUserTps)
         c.tpsBypass = want != 240;
         c.tps = static_cast<float>(want);
         c.save();
@@ -1285,6 +1303,8 @@ void onLevelEnter(PlayLayer* pl) {
         s.armed = true;
         s.restartAfter = true;
     }
+    // bot still on from before: it plays at the replay's TPS again (your own TPS came back when you left)
+    if (s.mode == Mode::Playback && !s.macro.empty()) applyReplayTps();
     releaseCps();
     s.practice.clear();
     s.practiceCp = nullptr;
@@ -1301,6 +1321,7 @@ void onLevelEnter(PlayLayer* pl) {
 // The level is being left: the saved checkpoints belong to it, so they are freed while it still exists.
 void onLevelExit() {
     if (active()) stop("Stopped");
+    restoreUserTps();            // your own TPS again outside of this level's count / bot
     s.restartAfter = false;
     s.cardHold = false;
     s.musicAfterCard = false;
@@ -1745,6 +1766,8 @@ void setMode(Mode m) {
     } else {
         s.msg = "Idle";
     }
+    // Disabled / Record: your own TPS again (Record records at the TPS you play at)
+    if (m != Mode::Playback) restoreUserTps();
 }
 
 // name for a new replay of this level ("Level", "Level (1)", ...)
@@ -1840,8 +1863,18 @@ std::string startCounting() {
 // many game steps per frame while counting
 float speedFactor() { return 1.f; }
 
-void cancelCounting() { if (active()) stop("Stopped"); }
-void abortCounting(std::string const& why) { if (active()) stop(why); }
+// a count that is stopped (not finished) gives your own TPS back right away; a finished count keeps the
+// replay's TPS for the bot playback that follows it
+void cancelCounting() {
+    if (!active()) return;
+    stop("Stopped");
+    restoreUserTps();
+}
+void abortCounting(std::string const& why) {
+    if (!active()) return;
+    stop(why);
+    restoreUserTps();
+}
 
 bool isRecording() { return s.recording || s.armed; }
 bool botPlaying() { return s.mode == Mode::Playback && !s.macro.empty(); }

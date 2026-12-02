@@ -11,7 +11,9 @@
     X(layoutMode, false) X(practiceSync, false) \
     X(counterHud, true) X(counterSfx, true) X(ignoreInputs, true) X(counterOverlay, true) X(saveOnFinish, true) X(counterList, false) \
     X(autoclicker, false) X(preciseCount, true) X(hitboxFill, false) X(showCps, true) \
-    X(multiOn, true) X(unlockIcons, false) X(showFree, true)
+    X(multiOn, true) X(unlockIcons, false) X(showFree, true) X(deathHitboxes, true)
+// deathHitboxes = "Hitboxes on death": when you die the hitboxes (objects + player) appear, also with "Hitboxes"
+// off. It replaces GD's own automatic hitboxes on death (off = no hitboxes when you die).
 // preciseCount = "CBF Count": windows measured between frames (decimals). Off: whole frames only, also for
 // replays that were counted with it (shown without decimals right away, no new count needed).
 // showFree = "Count every click": 25+ frame windows (free inputs) are shown too ("25+"), nothing is skipped.

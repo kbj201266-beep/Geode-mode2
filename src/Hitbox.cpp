@@ -30,6 +30,7 @@ namespace {
     struct TrailBox {
         CCRect outer, inner;
         uint8_t click;                 // 0 nothing, 1 a press started on this tick, 2 a release
+        uint32_t seq = 0;              // running number (which boxes are already drawn)
     };
     std::deque<TrailBox> g_trail1, g_trail2;
     uint8_t g_pendingClick[2] = {0, 0};   // press / release that the next trail box of player 1 / 2 gets
@@ -636,69 +637,203 @@ namespace {
         poly(n, cornersIn(playerInner(p), lineW()), kSolidCol, false, alpha);
     }
 
+    // ---- hitbox trail ----
     // Trail = the player hitbox of every physics tick as hollow outlines: the box red (a press tick green, a
     // release tick cyan) and the inner 30% box blue, filled only when "Fill hitboxes" is on. The dark red rotated
-    // box belongs to the player only (Player hitbox), it is not left in the trail (v1.10.6 drew it behind every
-    // trail box). Older boxes get darker: up to 0.75 is taken off each color channel for the oldest of a full
-    // trail.
-    // It follows the TPS: at 240 TPS the single boxes show, the higher the TPS the closer they lie.
-    // No lag at any TPS: a box that would land (almost) on the box drawn before it is left out (it would not
-    // change the picture), and at most kMaxTrailDraw boxes per player are drawn.
-    constexpr size_t kMaxTrailDraw = 900;
-    std::vector<size_t> g_pick;            // reused every frame (no allocation per frame)
+    // box belongs to the player only (Player hitbox), it is not left in the trail. Older parts get darker (8 steps,
+    // up to 0.75 taken off each color channel at the end of a full trail). It follows the TPS: at 240 TPS the
+    // single boxes show, the higher the TPS the closer they lie.
+    //
+    // Drawing (v1.10.8): every box is drawn ONCE. Before, the whole trail was drawn again every frame - at a high
+    // TPS up to 1800 outlined boxes per frame, which lagged badly. Now:
+    //  - drawn boxes stay in small chunks (two draw nodes each: the boxes, and the inner boxes which always lie
+    //    above every box); each frame only the boxes added since the last frame are drawn into the newest chunk
+    //  - a chunk is removed as a whole once all its boxes are older than the trail length
+    //  - a chunk is drawn again only when it gets one step darker or a look setting (opacity, line width, fill)
+    //    changes - a few chunks per second instead of the whole trail every frame
+    //  - chunks outside the screen are not rendered at all
+    //  - a box that lies less than kTrailGap from the last drawn box is not drawn (it would not change the
+    //    picture; at a high TPS most ticks lie that close together)
+    constexpr size_t kChunkBoxes = 40;
+    constexpr int kShades = 8;
+    constexpr float kTrailGap = 0.75f;
 
-    void drawTrail(CCDrawNode* n, std::deque<TrailBox> const& t) {
-        if (t.empty()) return;
+    struct TrailChunk {
+        CCDrawNode* outer = nullptr;     // the boxes (red / green / cyan)
+        CCDrawNode* inner = nullptr;     // the inner boxes (blue)
+        std::vector<TrailBox> boxes;
+        uint32_t lastSeq = 0;
+        int shade = 0;                   // darkness step it is drawn with
+        float minX = 1e9f, maxX = -1e9f;
+    };
+    struct TrailDraw {
+        std::deque<TrailChunk> chunks;
+        uint32_t handled = 0;            // the newest box already looked at (drawn or left out)
+        bool hasLast = false;
+        TrailBox last{};                 // the last box that was drawn
+    };
+    TrailDraw g_draw[2];
+    CCNode* g_trailParent = nullptr;     // the hitbox draw node the chunks live in
+    CCNode* g_outerRoot = nullptr;       // all boxes
+    CCNode* g_innerRoot = nullptr;       // all inner boxes (above every box)
+    bool g_trailDropPending = false;     // a reset happened: the drawn chunks go at the next frame
+    long long g_trailLook = 0;           // the look settings the chunks were drawn with
+    uint32_t g_seq = 0;
+
+    // the chunks belong to a level / editor that may already be gone: forget them without touching them
+    void forgetTrailNodes() {
+        for (auto& d : g_draw) {
+            d.chunks.clear();
+            d.handled = 0;
+            d.hasLast = false;
+        }
+        g_trailParent = g_outerRoot = g_innerRoot = nullptr;
+        g_trailDropPending = false;
+    }
+    void removeChunk(TrailChunk& ch) {
+        if (ch.outer) ch.outer->removeFromParentAndCleanup(true);
+        if (ch.inner) ch.inner->removeFromParentAndCleanup(true);
+        ch.outer = ch.inner = nullptr;
+    }
+    // only while the node they live in is known to be alive
+    void removeTrailChunks() {
+        for (auto& d : g_draw) {
+            for (auto& ch : d.chunks) removeChunk(ch);
+            d.chunks.clear();
+            d.hasLast = false;
+        }
+    }
+
+    long long trailLookKey() {
+        auto& c = Cfg::get();
+        auto q = [](float v) { return static_cast<long long>(std::lround(v * 1000.f)); };
+        return q(c.trailAlpha) + q(c.boxFillAlpha) * 2003LL + q(c.hitLine) * 4006009LL + (c.hitboxFill ? 1LL << 40 : 0LL);
+    }
+
+    // the corners of a box with the outline drawn INSIDE it (so the drawn box is exactly the hitbox)
+    void insetCorners(CCRect const& r, float w, CCPoint* out) {
+        float ix = std::min(w, r.size.width / 4.f), iy = std::min(w, r.size.height / 4.f);
+        float x0 = r.origin.x + ix, y0 = r.origin.y + iy, x1 = r.getMaxX() - ix, y1 = r.getMaxY() - iy;
+        out[0] = CCPoint(x0, y0);
+        out[1] = CCPoint(x1, y0);
+        out[2] = CCPoint(x1, y1);
+        out[3] = CCPoint(x0, y1);
+    }
+
+    float shadeDark(int s) { return 0.75f * (static_cast<float>(s) + 0.5f) / static_cast<float>(kShades); }
+
+    void drawChunkBox(TrailChunk& ch, TrailBox const& b, float dark) {
         auto& cfg = Cfg::get();
         float a = std::clamp(cfg.trailAlpha, 0.05f, 1.f);            // "Trail opacity" slider
         float fillA = cfg.hitboxFill ? std::clamp(cfg.boxFillAlpha, 0.f, 1.f) * a : 0.f;
         float bw = lineW();
-        float step = 0.75f / static_cast<float>(trailLimit());
-        size_t n0 = t.size();
-        auto shade = [&](ccColor3B c, size_t i, float alpha) {
-            float d = static_cast<float>(n0 - i) * step;             // oldest darkest, newest almost unchanged
-            return ccColor4F{std::max(0.f, c.r / 255.f - d), std::max(0.f, c.g / 255.f - d),
-                             std::max(0.f, c.b / 255.f - d), alpha};
+        auto col = [dark](ccColor3B c, float alpha) {
+            return ccColor4F{std::max(0.f, c.r / 255.f - dark), std::max(0.f, c.g / 255.f - dark),
+                             std::max(0.f, c.b / 255.f - dark), alpha};
         };
-        // one box like the player hitbox: outline (inside the box, like drawPlayer), fill only with Fill hitboxes
-        auto box = [&](std::vector<CCPoint> const& v, ccColor3B c, size_t i) {
-            n->drawPolygon(const_cast<CCPoint*>(v.data()), static_cast<unsigned>(v.size()), shade(c, i, fillA), bw,
-                           shade(c, i, a));
-        };
-        // which boxes to draw: always the newest one and every press / release box; the others only when they
-        // moved at least `gap` from the last drawn one (or changed size). Too many: the gap doubles.
-        float gap = 0.35f;
-        for (int pass = 0; pass < 6; ++pass) {
-            g_pick.clear();
-            TrailBox const* last = nullptr;
-            for (size_t i = 0; i < n0; ++i) {
-                auto const& b = t[i];
-                float dx = last ? std::fabs(b.outer.origin.x - last->outer.origin.x) : 1e9f;
-                float dy = last ? std::fabs(b.outer.origin.y - last->outer.origin.y) : 1e9f;
-                bool resized = last && (std::fabs(b.outer.size.width - last->outer.size.width) > 0.05f ||
-                                        std::fabs(b.outer.size.height - last->outer.size.height) > 0.05f);
-                if (!last || b.click || i + 1 == n0 || resized || dx >= gap || dy >= gap) {
-                    g_pick.push_back(i);
-                    last = &b;
-                }
-            }
-            if (g_pick.size() <= kMaxTrailDraw) break;
-            gap *= 2.f;
+        ccColor3B oc = b.click == 1 ? ccColor3B{0, 255, 0} : b.click == 2 ? ccColor3B{0, 255, 255} : kPlayerCol;
+        CCPoint v[4];
+        insetCorners(b.outer, bw, v);
+        ch.outer->drawPolygon(v, 4, col(oc, fillA), bw, col(oc, a));
+        insetCorners(b.inner, bw, v);
+        ch.inner->drawPolygon(v, 4, col(kSolidCol, fillA), bw, col(kSolidCol, a));
+    }
+
+    void redrawChunk(TrailChunk& ch, int s) {
+        ch.shade = s;
+        ch.outer->clear();
+        ch.inner->clear();
+        float dark = shadeDark(s);
+        for (auto const& b : ch.boxes) drawChunkBox(ch, b, dark);
+    }
+
+    // one player's trail for this frame: drop old chunks, draw the new boxes, darken, hide what is off screen
+    void feedTrail(TrailDraw& d, std::deque<TrailBox> const& t, bool relook, float x0, float x1) {
+        if (t.empty()) {
+            for (auto& ch : d.chunks) removeChunk(ch);
+            d.chunks.clear();
+            d.hasLast = false;
+            return;
         }
-        // the boxes first, the inner boxes on top
-        for (size_t i : g_pick) {
+        uint32_t oldest = t.front().seq, newest = t.back().seq;
+        while (!d.chunks.empty() && d.chunks.front().lastSeq < oldest) {     // all its boxes are too old
+            removeChunk(d.chunks.front());
+            d.chunks.pop_front();
+        }
+        if (d.chunks.empty()) d.hasLast = false;
+        // the boxes added since the last frame (always at the end)
+        size_t start = t.size();
+        while (start > 0 && t[start - 1].seq > d.handled) --start;
+        for (size_t i = start; i < t.size(); ++i) {
             auto const& b = t[i];
-            ccColor3B oc = b.click == 1 ? ccColor3B{0, 255, 0} : b.click == 2 ? ccColor3B{0, 255, 255} : kPlayerCol;
-            box(cornersIn(b.outer, bw), oc, i);
+            d.handled = b.seq;
+            if (d.hasLast && !b.click) {
+                float dx = std::fabs(b.outer.origin.x - d.last.outer.origin.x);
+                float dy = std::fabs(b.outer.origin.y - d.last.outer.origin.y);
+                bool resized = std::fabs(b.outer.size.width - d.last.outer.size.width) > 0.05f ||
+                               std::fabs(b.outer.size.height - d.last.outer.size.height) > 0.05f;
+                if (!resized && dx < kTrailGap && dy < kTrailGap) continue;
+            }
+            if (d.chunks.empty() || d.chunks.back().boxes.size() >= kChunkBoxes) {
+                TrailChunk fresh;
+                fresh.outer = kt::newDrawNode();
+                fresh.inner = kt::newDrawNode();
+                g_outerRoot->addChild(fresh.outer);
+                g_innerRoot->addChild(fresh.inner);
+                d.chunks.push_back(std::move(fresh));
+            }
+            auto& ch = d.chunks.back();
+            ch.boxes.push_back(b);
+            ch.lastSeq = b.seq;
+            ch.minX = std::min(ch.minX, b.outer.getMinX());
+            ch.maxX = std::max(ch.maxX, b.outer.getMaxX());
+            drawChunkBox(ch, b, shadeDark(ch.shade));
+            d.last = b;
+            d.hasLast = true;
         }
-        for (size_t i : g_pick) box(cornersIn(t[i].inner, bw), kSolidCol, i);
+        // older chunks get darker step by step; chunks off screen are not rendered
+        long long limit = std::max(1, trailLimit());
+        for (auto& ch : d.chunks) {
+            long long age = static_cast<long long>(newest) - static_cast<long long>(ch.lastSeq);
+            int s = static_cast<int>(std::clamp(age * kShades / limit, 0LL, static_cast<long long>(kShades - 1)));
+            if (s != ch.shade || relook) redrawChunk(ch, s);
+            bool vis = ch.maxX >= x0 && ch.minX <= x1;
+            ch.outer->setVisible(vis);
+            ch.inner->setVisible(vis);
+        }
+    }
+
+    // The trail of this frame (level or editor). `parent` is the hitbox draw node; the chunks are its children,
+    // so they are drawn above the hitboxes and go away with it.
+    void trailFrame(CCNode* parent, bool on, float x0, float x1) {
+        if (parent != g_trailParent) {
+            forgetTrailNodes();                  // the old chunks belong to the old node
+            g_trailParent = parent;
+        }
+        if (!parent) return;
+        if (!on || g_trailDropPending) {
+            removeTrailChunks();
+            g_trailDropPending = false;
+            if (!on) return;
+        }
+        if (!g_outerRoot) {
+            g_outerRoot = CCNode::create();
+            g_innerRoot = CCNode::create();
+            parent->addChild(g_outerRoot, 1);
+            parent->addChild(g_innerRoot, 2);
+        }
+        long long look = trailLookKey();
+        bool relook = look != g_trailLook;
+        g_trailLook = look;
+        feedTrail(g_draw[0], g_trail1, relook, x0, x1);
+        feedTrail(g_draw[1], g_trail2, relook, x0, x1);
     }
 
     void push(std::deque<TrailBox>& t, PlayerObject* p, uint8_t& click) {
         if (!p || p->m_isDead) return;          // a dead player has no hitbox
         auto outer = playerOuter(p);
         if (!sanePlayerBox(outer)) return;
-        t.push_back({outer, playerInner(p), click});
+        t.push_back({outer, playerInner(p), click, ++g_seq});
         click = 0;
         // "Trail length (ticks)": how many ticks are kept (480 = 2 s at 240 TPS, like QOLMod)
         int limit = trailLimit();
@@ -740,24 +875,33 @@ void onTick(GJBaseGameLayer* pl) {
     else g_trail2.clear();
 }
 
-// New level: the object cache and the draw node belong to the old one.
+namespace {
+    void clearTrailData() {
+        g_trail1.clear();
+        g_trail2.clear();
+        g_center1.clear();
+        g_center2.clear();
+        g_clicks.clear();
+        g_pendingClick[0] = g_pendingClick[1] = 0;
+    }
+}
+
+// New level: the object cache and the draw nodes belong to the old one (which may already be gone: its trail
+// chunks are forgotten, never touched).
 void enter() {
     g_owner = nullptr;
     g_count = 0;
     g_sorted.clear();
     g_node = nullptr;
-    reset();
+    forgetTrailNodes();
+    clearTrailData();
 }
 
 // Every death / restart: only the trails. The object cache stays (sorting the whole level again on every
-// death caused a hitch each time).
+// death caused a hitch each time). The drawn trail chunks are removed with the next frame's drawing.
 void reset() {
-    g_trail1.clear();
-    g_trail2.clear();
-    g_center1.clear();
-    g_center2.clear();
-    g_clicks.clear();
-    g_pendingClick[0] = g_pendingClick[1] = 0;
+    clearTrailData();
+    g_trailDropPending = true;
 }
 
 // a click or release (yours, the bot's or the autoclicker's): the next trail box is green (press) or cyan
@@ -775,14 +919,29 @@ void onClick(GJBaseGameLayer* pl, bool down, bool p1) {
     }
 }
 
-static void drawAll(PlayLayer* pl, CCDrawNode* node, Cfg const& c);
+static void drawAll(PlayLayer* pl, CCDrawNode* node, Cfg const& c, bool deathShow);
+
+namespace {
+    // you just died (the death effect / the wait until the respawn)
+    bool playerDead(PlayLayer* pl) {
+        if (pl->m_player1 && pl->m_player1->m_isDead) return true;
+        return pl->m_gameState.m_isDualMode && pl->m_player2 && pl->m_player2->m_isDead;
+    }
+}
 
 void update(PlayLayer* pl) {
     auto& c = Cfg::get();
     syncTrailSwitch();          // switched on in the menu (game paused): no old boxes are drawn
+    // GD's own automatic "hitboxes on death" is replaced by the toolkit's switch (see Hooks.cpp)
+    pl->m_hitboxesOnDeath = false;
+    // "Hitboxes on death": the hitboxes (objects + player) appear when you die, even with "Hitboxes" off
+    bool deathShow = c.deathHitboxes && playerDead(pl);
     static bool s_drawn = false;
-    if (!c.hitboxes && !c.playerHitbox && !c.hitboxTrail && !c.hitborders) {
-        if (s_drawn && g_node) g_node->clear();     // nothing on: no work at all after the first clear
+    if (!c.hitboxes && !c.playerHitbox && !c.hitboxTrail && !c.hitborders && !deathShow) {
+        if (s_drawn && g_node) {
+            g_node->clear();                         // nothing on: no work at all after the first clear
+            trailFrame(g_node, false, 0.f, 0.f);
+        }
         s_drawn = false;
         return;
     }
@@ -794,7 +953,7 @@ void update(PlayLayer* pl) {
     // to the Geode log (a few times only) so a vanishing overlay can be traced
     static int s_errors = 0;
     try {
-        drawAll(pl, node, c);
+        drawAll(pl, node, c, deathShow);
     } catch (std::exception const& e) {
         node->clear();
         if (s_errors++ < 5) log::warn("[hitbox] drawing failed: {}", e.what());
@@ -804,29 +963,26 @@ void update(PlayLayer* pl) {
     }
 }
 
-static void drawAll(PlayLayer* pl, CCDrawNode* node, Cfg const& c) {
+static void drawAll(PlayLayer* pl, CCDrawNode* node, Cfg const& c, bool deathShow) {
     ensureCache(pl);
+    float x0, x1;
+    viewRange(pl, x0, x1);
 
     // Hitborders and hitboxes are independent: turn both on to get the NaN look (merged danger area underneath,
     // the real object hitboxes drawn on top). Anything drawn later ends up above what was drawn before.
     if (c.hitborders) drawHitborders(node, pl);
 
-    if (c.hitboxTrail) {
-        drawTrail(node, g_trail1);
-        drawTrail(node, g_trail2);
-    }
-
     // object hitboxes like GD's own (practice mode): outlines only - spikes / saws red, blocks blue, the rest green
-    if (c.hitboxes) {
-        float x0, x1;
-        viewRange(pl, x0, x1);
-        forNear(x0, x1, [&](GameObject* obj) { drawObject(node, obj, 1.f, kindOf(obj)); });
-    }
+    bool objects = c.hitboxes || deathShow;
+    if (objects) forNear(x0, x1, [&](GameObject* obj) { drawObject(node, obj, 1.f, kindOf(obj)); });
     // the player hitbox works on its own (no need to turn on "Show hitboxes")
-    if (c.playerHitbox || c.hitboxes) {
+    if (c.playerHitbox || objects) {
         drawPlayer(node, pl->m_player1, 1.f);
         if (pl->m_gameState.m_isDualMode) drawPlayer(node, pl->m_player2, 1.f);
     }
+
+    // the trail: its own chunks above all of this, only the new boxes are drawn (see trailFrame)
+    trailFrame(node, c.hitboxTrail, x0, x1);
 }
 
 // Level editor (also while building, not only in playtest): every object on screen gets its hitbox; in a
@@ -840,7 +996,10 @@ void updateEditor(LevelEditorLayer* ed) {
     bool playing = ed->m_playbackMode != PlaybackMode::Not;
     bool any = c.hitboxes || c.playerHitbox || (playing && c.hitboxTrail);
     if (!any) {
-        if (node) node->clear();
+        if (node) {
+            node->clear();
+            trailFrame(node, false, 0.f, 0.f);
+        }
         return;
     }
     if (!node) {
@@ -851,13 +1010,11 @@ void updateEditor(LevelEditorLayer* ed) {
     node->clear();
     static int s_errors = 0;
     try {
-        if (playing && c.hitboxTrail) {
-            drawTrail(node, g_trail1);
-            drawTrail(node, g_trail2);
-        }
+        float x0, x1, y0, y1;
+        viewRange(ed, x0, x1, &y0, &y1);
+        // the trail: its own chunks, only the new boxes are drawn (see trailFrame)
+        trailFrame(node, playing && c.hitboxTrail, x0, x1);
         if (c.hitboxes && ed->m_objects) {
-            float x0, x1, y0, y1;
-            viewRange(ed, x0, x1, &y0, &y1);
             for (auto obj : CCArrayExt<GameObject*>(ed->m_objects)) {
                 if (!obj || obj->m_isNoTouch) continue;
                 auto kind = editorKind(obj);

@@ -71,13 +71,17 @@ namespace {
         float w = l->getContentSize().width;
         l->setScale(w > 0.f && w * scale > maxW ? std::max(0.05f, maxW / w) : scale);
     }
-    // the caption of a button never sticks out of the button
+    // The caption of a button never sticks out of it, and the button itself is never wider than `width` (GD's
+    // buttons can come out wider than asked - side by side they then overlapped).
     void fitButton(ButtonSprite* spr, float width) {
-        if (!spr || !spr->m_label) return;
-        auto l = spr->m_label;
-        float w = l->getContentSize().width * l->getScale();
-        float room = std::max(10.f, width - 12.f);
-        if (w > room && w > 0.f) l->setScale(l->getScale() * room / w);
+        if (!spr) return;
+        if (auto l = spr->m_label) {
+            float w = l->getContentSize().width * l->getScale();
+            float room = std::max(10.f, width - 12.f);
+            if (w > room && w > 0.f) l->setScale(l->getScale() * room / w);
+        }
+        float bw = spr->getContentSize().width * spr->getScale();
+        if (bw > width && bw > 0.f) spr->setScale(spr->getScale() * width / bw);
     }
 
     struct BoolRef { bool* v; bool restart; };
@@ -213,7 +217,7 @@ namespace {
             float hx[] = {-228.f, -183.f, -123.f, -40.f, 40.f, 85.f, 136.f, 185.f};
             for (int i = 0; i < 8; ++i) text(heads[i], {m_c.x + hx[i] * m_s, hy}, 0.26f * m_s, kMuted, m_mainLayer, 0.5f);
 
-            auto hint = text("window in frames:  from <= window < to   (2 - 2 = 2.00 to 2.99)   first band that fits wins",
+            auto hint = text("window in frames: from <= window < to - the first band that fits wins",
                              {m_c.x, m_c.y - m_h / 2 + 42.f}, 0.22f, kMuted, m_mainLayer, 0.5f);
             fitLabel(hint, 0.22f, m_w - 24.f);
 
@@ -400,7 +404,7 @@ namespace {
             changed();
         }
         void onReset(CCObject*) {
-            createQuickPopup("Reset bands", "Back to the 9 CBF bands (0-1, 1-2 ... 10+)?", "No", "Yes",
+            createQuickPopup("Reset bands", "Back to the 9 CBF bands: 0-1, 1-2 ... 10+?", "No", "Yes",
                              [this](FLAlertLayer*, bool yes) {
                                  if (!yes) return;
                                  Cfg::get().resetBands();
@@ -532,7 +536,8 @@ namespace {
         static constexpr float SIDE = 128.f;     // sidebar (from the panel's left edge)
         static constexpr float GUTTER = 30.f;    // right edge: scroll arrows and bar
         static constexpr float HEAD = 44.f;      // top of the right side: tab title + close button
-        static constexpr float ROW = 26.f;       // one row (switch, slider, text box)
+        static constexpr float ROW = 30.f;       // one row (switch, slider, text box) - room between neighbours
+        static constexpr float kToggleScale = 0.48f;
         float W = 560.f;                          // panel width (from the screen width)
         float m_cw = 360.f;                       // width of the rows
         float m_viewH = 246.f;                    // visible height of the rows
@@ -712,11 +717,12 @@ namespace {
         // text left, switch in the right column
         void addToggle(char const* text, bool& ref, bool restart = false) {
             float c = rowCenter(ROW);
-            label(text, "bigFont.fnt", 0.36f, kText, {4.f, c}, {0.f, 0.5f}, m_cw - 40.f, m_inner);
-            auto t = CCMenuItemToggler::createWithStandardSprites(this, menu_selector(ToolkitMenu::onToggle), 0.55f);
+            label(text, "bigFont.fnt", 0.36f, kText, {4.f, c}, {0.f, 0.5f}, m_cw - 44.f, m_inner);
+            auto t = CCMenuItemToggler::createWithStandardSprites(this, menu_selector(ToolkitMenu::onToggle),
+                                                                  kToggleScale);
             t->toggle(ref);
             t->setTag(static_cast<int>(m_bools.size()));
-            t->setPosition({m_cw - 12.f, c});
+            t->setPosition({m_cw - 13.f, c});
             m_menu->addChild(t);
             m_bools.push_back({&ref, restart});
         }
@@ -743,20 +749,24 @@ namespace {
             return in;
         }
 
-        // text left, slider in the middle, the value (can be typed) in the right column
+        // text left, slider in the middle, the value (can be typed) in the right column. The slider's knob sticks
+        // out over both ends of its bar (at 0 and at the maximum): kKnob of room is kept free on each side.
         void addSlider(char const* text, float* f, int* i, float lo, float hi, char const* fmt, bool noMax = false) {
             float c = rowCenter(ROW);
             constexpr float boxW = 50.f;
-            auto sl = Slider::create(this, menu_selector(ToolkitMenu::onSlider), 0.5f);
+            constexpr float kKnob = 12.f;
+            constexpr float kSliderScale = 0.45f;
+            auto sl = Slider::create(this, menu_selector(ToolkitMenu::onSlider), kSliderScale);
             float cur = f ? *f : static_cast<float>(*i);
             sl->setValue(std::clamp((cur - lo) / (hi - lo), 0.f, 1.f));
-            float sw = sliderWidth(sl, 0.5f);
-            sl->setPosition({m_cw - boxW - 10.f - sw / 2.f, c});
+            float sw = sliderWidth(sl, kSliderScale);
+            float sliderX = m_cw - boxW - 8.f - kKnob - sw / 2.f;
+            sl->setPosition({sliderX, c});
             size_t idx = m_sliders.size();
             sl->getThumb()->setTag(static_cast<int>(idx));
             m_inner->addChild(sl, 4);
-            label(text, "bigFont.fnt", 0.36f, kText, {4.f, c}, {0.f, 0.5f}, std::max(40.f, m_cw - boxW - sw - 24.f),
-                  m_inner);
+            float textW = sliderX - sw / 2.f - kKnob - 8.f - 4.f;
+            label(text, "bigFont.fnt", 0.36f, kText, {4.f, c}, {0.f, 0.5f}, std::max(40.f, textW), m_inner);
             char buf[32];
             std::snprintf(buf, sizeof buf, fmt, cur);
             auto in = makeInput(m_cw - boxW / 2.f, c, boxW, buf, "0123456789.", noMax ? 9 : 7,
@@ -898,7 +908,7 @@ namespace {
             addToggle("Physical TPS", c.tpsBypass);
             // drag up to 2000, or type any number (no upper limit)
             addSlider("TPS", &c.tps, nullptr, 240.f, 2000.f, "%.0f", true);
-            addHint("TPS: drag up to 2000, or type any number (no limit)");
+            addHint("TPS: drag up to 2000 or type any number");
             addToggle("Show TPS", c.showTps);
             addSection("Autoclicker");
             addToggle("Autoclicker", c.autoclicker);
@@ -908,14 +918,17 @@ namespace {
         void buildHitbox(Cfg& c) {
             // QOLMod look: thin outlines (0.35), no fill, trail of 480 ticks - also in the level editor
             addSection("Show");
-            addToggle("Hitboxes (also in the editor)", c.hitboxes);
+            addToggle("Hitboxes", c.hitboxes);                   // also in the level editor
+            // when you die the hitboxes appear (also with Hitboxes off) - instead of GD's own automatic ones
+            addToggle("Hitboxes on death", c.deathHitboxes);
             addToggle("Player hitbox", c.playerHitbox);
             addToggle("Hitbox trail", c.hitboxTrail);
-            addToggle("Hitborders (NaN style)", c.hitborders);
+            addToggle("Hitborders", c.hitborders);               // NaN style
             addToggle("Fill hitboxes", c.hitboxFill);
             addSection("Look");
-            // the trail gets one box per physics tick: at a higher TPS it is smoother, as long in time
-            addSlider("Trail length (240 TPS ticks)", nullptr, &c.trailTicks, 10.f, 2000.f, "%.0f");
+            // ticks at 240 TPS: the trail gets one box per physics tick, at a higher TPS it is smoother and as
+            // long in time
+            addSlider("Trail length", nullptr, &c.trailTicks, 10.f, 2000.f, "%.0f");
             addSlider("Trail opacity", &c.trailAlpha, nullptr, 0.05f, 1.f, "%.2f");
             addSlider("Fill opacity", &c.boxFillAlpha, nullptr, 0.f, 1.f, "%.2f");
             addSlider("Line width", &c.hitLine, nullptr, 0.1f, 2.f, "%.2f");
@@ -923,16 +936,16 @@ namespace {
         }
 
         void buildPath(Cfg& c) {
-            addToggle("Pathfinder (experimental)", c.pathfinder);
+            addToggle("Pathfinder", c.pathfinder);                // experimental
             addSlider("Length", nullptr, &c.pathLen, 10.f, 300.f, "%.0f");
             addHint("green = hold    red = release");
         }
 
         void buildDisplay(Cfg& c) {
             addSection("Overlay");
-            addToggle("Show CPS (top right)", c.showCps);
+            addToggle("Show CPS", c.showCps);                     // top right
             addToggle("Counter overlay", c.counterOverlay);
-            addToggle("Window + Hz (bottom right)", c.counterHud);
+            addToggle("Window + Hz", c.counterHud);               // bottom right
             addToggle("Window cue sound", c.counterSfx);
             addSection("Level");
             addToggle("Layout mode", c.layoutMode);
@@ -949,7 +962,8 @@ namespace {
             char const* names[3] = {"Disabled", "Record", "Playback"};
             float seg = m_cw / 3.f;
             for (int i = 0; i < 3; ++i) {
-                auto t = CCMenuItemToggler::createWithStandardSprites(this, menu_selector(ToolkitMenu::onMode), 0.55f);
+                auto t = CCMenuItemToggler::createWithStandardSprites(this, menu_selector(ToolkitMenu::onMode),
+                                                                      kToggleScale);
                 t->setTag(i);
                 t->setPosition({static_cast<float>(i) * seg + 12.f, c});
                 m_menu->addChild(t);
@@ -972,7 +986,7 @@ namespace {
             float nameW = m_cw - 64.f;
             m_replayName = {label("", "bigFont.fnt", 0.36f, kAccent, {m_cw / 2.f, r}, {0.5f, 0.5f}, nameW, m_inner),
                             0.36f, nameW};
-            addToggle("Ignore Inputs (only the bot clicks)", Cfg::get().ignoreInputs);
+            addToggle("Ignore Inputs", Cfg::get().ignoreInputs);  // only the bot clicks while it plays
             char const* tex = "GJ_button_04.png";
             addButtons({{"New", menu_selector(ToolkitMenu::onNew), tex},
                         {"Save", menu_selector(ToolkitMenu::onSave), tex},
@@ -986,7 +1000,7 @@ namespace {
         // the Counter Settings (decimals, the TPS frames are counted at, multi-press labels).
         void buildCounter() {
             float cw = m_cw;
-            addHint("1. Record (practice mode = whole level)    2. Count");
+            addHint("1. Record    2. Count");
             addButtons({{"Record", menu_selector(ToolkitMenu::onRecord), "GJ_button_02.png"},
                         {"Count", menu_selector(ToolkitMenu::onCount), "GJ_button_01.png"},
                         {"Stop", menu_selector(ToolkitMenu::onCancel), "GJ_button_06.png"}});
@@ -1013,14 +1027,14 @@ namespace {
                 m_menu->addChild(b);
             }
 
-            addToggle("Show Rings (window circles)", Cfg::get().counterOverlay);
+            addToggle("Show Rings", Cfg::get().counterOverlay);   // the circles with the window
             addToggle("Show Results List", Cfg::get().counterList);
             // CBF Count: every edge is measured with the input placed BETWEEN two frames (like Click Between
             // Frames), to 1/1024 frame - a few extra runs per click. Off: whole frames only; windows counted with
             // it show without decimals right away (switch it on again and the decimals are back)
-            addToggle("CBF Count (off = whole frames)", Cfg::get().preciseCount);
+            addToggle("CBF Count", Cfg::get().preciseCount);
             // Count every click: 25+ frame windows (free inputs) get a "25+" ring too - nothing is skipped
-            addToggle("Count every click (25+ too)", Cfg::get().showFree);
+            addToggle("Count every click", Cfg::get().showFree);
             addButtons({{"Bands", menu_selector(ToolkitMenu::onBands), "GJ_button_01.png"},
                         {"Copy Info", menu_selector(ToolkitMenu::onCopy), "GJ_button_04.png"},
                         {"My Sounds", menu_selector(ToolkitMenu::onSounds), "GJ_button_04.png"}});
@@ -1045,18 +1059,20 @@ namespace {
         void buildCounterSettings() {
             auto& c = Cfg::get();
             addSection("Counter Settings");
-            char const* decNames[3] = {"Frame decimals (0-2)", "ms decimals (0-2)", "Hz decimals (0-2)"};
+            char const* decNames[3] = {"Frame decimals", "ms decimals", "Hz decimals"};      // 0, 1 or 2
             for (int k = 0; k < 3; ++k) {
                 m_dec[k] = addChoice(decNames[k], std::to_string(std::clamp(*decRef(k), 0, 2)),
                                      menu_selector(ToolkitMenu::onDecimals), k);
             }
-            addInputRow("Frames counted at TPS (0 = 240)", std::to_string(c.frameTps), "0123456789", 9,
+            // 0 = 240
+            addInputRow("Frames counted at TPS", std::to_string(c.frameTps), "0123456789", 9,
                         [](std::string const& s) {
                             Cfg::get().frameTps = std::clamp(std::atoi(s.c_str()), 0, 999999999);
                             Cfg::get().save();
                         });
-            addToggle("Multi-press labels (same frame)", c.multiOn);
-            addInputRow("Multi-press gap (frames, 0 = same)", std::to_string(c.multiGap), "0123456789", 2,
+            addToggle("Multi-press labels", c.multiOn);           // presses on the same frame
+            // frames, 0 = the same frame
+            addInputRow("Multi-press gap", std::to_string(c.multiGap), "0123456789", 2,
                         [](std::string const& s) {
                             Cfg::get().multiGap = std::clamp(std::atoi(s.c_str()), 0, 24);
                             Cfg::get().save();

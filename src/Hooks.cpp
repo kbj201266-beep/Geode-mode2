@@ -271,6 +271,16 @@ class $modify(KtPlayLayer, PlayLayer) {
         PlayLayer::destroyPlayer(player, obj);
     }
 
+    // GD's own hitboxes. GD shows them by itself while you are dead (its "hitboxes on death") - the toolkit's
+    // "Hitboxes on death" switch decides that now: on = the toolkit draws its hitboxes when you die, off = none.
+    // GD's own "Show hitboxes" (always on in practice) is left as it is.
+    bool shouldDrawDebugHitboxes() {
+        if (!PlayLayer::shouldDrawDebugHitboxes()) return false;
+        bool dead = m_playerDied || (m_player1 && m_player1->m_isDead);
+        if (dead && !m_isDebugDrawEnabled) return false;
+        return true;
+    }
+
     // no "New Best" popup for an attempt that used tools
     void showNewBest(bool newReward, int orbs, int diamonds, bool demonKey, bool noRetry, bool noTitle) {
         if (kt::safe::tainted()) return;

@@ -30,6 +30,8 @@ namespace {
     struct TrailBox {
         CCRect outer, inner;
         uint8_t click;                 // 0 nothing, 1 a press started on this tick, 2 a release
+        bool hasRot = false;           // the player's rotated box at this tick (drawn dark red, like Player hitbox)
+        CCPoint rot[4];
     };
     std::deque<TrailBox> g_trail1, g_trail2;
     uint8_t g_pendingClick[2] = {0, 0};   // press / release that the next trail box of player 1 / 2 gets
@@ -636,16 +638,14 @@ namespace {
         poly(n, cornersIn(playerInner(p), lineW()), kSolidCol, false, alpha);
     }
 
-    // Trail = the real hitbox of every physics tick (one box per tick, not per drawn frame), filled like the
-    // reference pictures: first all outer boxes (red; the tick of a press green, of a release cyan), then all
-    // inner boxes (blue) on top. Older boxes get darker: up to 0.75 is taken off each color channel for the
-    // oldest of a full trail.
-    // It follows the TPS: at 240 TPS the single boxes still show (each one with a darker edge), the higher the
-    // TPS the closer they lie, until the trail is one smooth band.
-    // No lag at any TPS: before, every box of the trail was drawn every frame with an outline (at 1000 TPS
-    // about 4000 outlined boxes per frame). Now a box that would land (almost) on the box drawn before it is
-    // left out (it would not change the picture), at most kMaxTrailDraw boxes per player are drawn, and boxes
-    // that overlap the one before get no outline (a filled box is 2 triangles, an outlined one 10).
+    // Trail = the PLAYER HITBOX of every physics tick, drawn exactly like "Player hitbox": hollow outlines
+    // (the rotated box dark red, the box red - a press tick green, a release tick cyan - and the inner 30% box
+    // blue), filled only when "Fill hitboxes" is on. Before (v1.10.4) every box was a filled square that covered
+    // the player; now they are open boxes again, one per tick. Older boxes get darker: up to 0.75 is taken off
+    // each color channel for the oldest of a full trail.
+    // It follows the TPS: at 240 TPS the single boxes show, the higher the TPS the closer they lie.
+    // No lag at any TPS: a box that would land (almost) on the box drawn before it is left out (it would not
+    // change the picture), and at most kMaxTrailDraw boxes per player are drawn.
     constexpr size_t kMaxTrailDraw = 900;
     std::vector<size_t> g_pick;            // reused every frame (no allocation per frame)
     std::vector<char> g_edge;
@@ -654,13 +654,19 @@ namespace {
         if (t.empty()) return;
         auto& cfg = Cfg::get();
         float a = std::clamp(cfg.trailAlpha, 0.05f, 1.f);            // "Trail opacity" slider
+        float fillA = cfg.hitboxFill ? std::clamp(cfg.boxFillAlpha, 0.f, 1.f) * a : 0.f;
         float bw = lineW();
         float step = 0.75f / static_cast<float>(trailLimit());
         size_t n0 = t.size();
-        auto shade = [&](ccColor3B c, size_t i, float mul) {
+        auto shade = [&](ccColor3B c, size_t i, float alpha) {
             float d = static_cast<float>(n0 - i) * step;             // oldest darkest, newest almost unchanged
-            return ccColor4F{std::max(0.f, c.r / 255.f * mul - d), std::max(0.f, c.g / 255.f * mul - d),
-                             std::max(0.f, c.b / 255.f * mul - d), a};
+            return ccColor4F{std::max(0.f, c.r / 255.f - d), std::max(0.f, c.g / 255.f - d),
+                             std::max(0.f, c.b / 255.f - d), alpha};
+        };
+        // one box like the player hitbox: outline (inside the box, like drawPlayer), fill only with Fill hitboxes
+        auto box = [&](std::vector<CCPoint> const& v, ccColor3B c, size_t i) {
+            n->drawPolygon(const_cast<CCPoint*>(v.data()), static_cast<unsigned>(v.size()), shade(c, i, fillA), bw,
+                           shade(c, i, a));
         };
         // which boxes to draw: always the newest one and every press / release box; the others only when they
         // moved at least `gap` from the last drawn one (or changed size). Too many: the gap doubles.
@@ -685,27 +691,31 @@ namespace {
             if (g_pick.size() <= kMaxTrailDraw) break;
             gap *= 2.f;
         }
-        for (size_t k = 0; k < g_pick.size(); ++k) {
-            size_t i = g_pick[k];
+        // the same order as the player hitbox: rotated box, box, inner box on top
+        for (size_t i : g_pick) {
+            auto const& b = t[i];
+            if (b.hasRot) box(std::vector<CCPoint>(b.rot, b.rot + 4), kPlayerRotCol, i);
+        }
+        for (size_t i : g_pick) {
             auto const& b = t[i];
             ccColor3B oc = b.click == 1 ? ccColor3B{0, 255, 0} : b.click == 2 ? ccColor3B{0, 255, 255} : kPlayerCol;
-            auto o = corners(b.outer);
-            if (g_edge[k]) n->drawPolygon(o.data(), 4, shade(oc, i, 1.f), bw, shade(oc, i, 0.6f));
-            else n->drawPolygon(o.data(), 4, shade(oc, i, 1.f), 0.f, shade(oc, i, 1.f));
+            box(cornersIn(b.outer, bw), oc, i);
         }
-        for (size_t k = 0; k < g_pick.size(); ++k) {
-            size_t i = g_pick[k];
-            auto in = corners(t[i].inner);
-            if (g_edge[k]) n->drawPolygon(in.data(), 4, shade(kSolidCol, i, 1.f), bw, shade(kSolidCol, i, 0.6f));
-            else n->drawPolygon(in.data(), 4, shade(kSolidCol, i, 1.f), 0.f, shade(kSolidCol, i, 1.f));
-        }
+        for (size_t i : g_pick) box(cornersIn(t[i].inner, bw), kSolidCol, i);
     }
 
     void push(std::deque<TrailBox>& t, PlayerObject* p, uint8_t& click) {
         if (!p || p->m_isDead) return;          // a dead player has no hitbox
         auto outer = playerOuter(p);
         if (!sanePlayerBox(outer)) return;
-        t.push_back({outer, playerInner(p), click});
+        TrailBox b{outer, playerInner(p), click};
+        // the rotated box too (like Player hitbox), when the player has one
+        if (p->m_orientedBox) {
+            auto& c = p->m_orientedBox->m_corners;
+            b.hasRot = true;
+            for (int k = 0; k < 4; ++k) b.rot[k] = c[k];
+        }
+        t.push_back(b);
         click = 0;
         // "Trail length (ticks)": how many ticks are kept (480 = 2 s at 240 TPS, like QOLMod)
         int limit = trailLimit();

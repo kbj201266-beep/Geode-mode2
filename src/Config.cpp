@@ -138,6 +138,23 @@ int Cfg::bandOf(float frames) const {
     return -1;
 }
 
+int Cfg::colorBandOf(float frames) const {
+    int b = bandOf(frames);
+    if (b >= 0) return b;
+    int best = -1;
+    float bestD = 1e30f;
+    for (size_t i = 0; i < bands.size(); ++i) {
+        auto const& x = bands[i];
+        if (!x.on) continue;
+        float d = frames < x.lo ? x.lo - frames : frames - x.top();      // distance to the band's range
+        if (d < bestD) {
+            bestD = d;
+            best = static_cast<int>(i);
+        }
+    }
+    return best;
+}
+
 std::string* Cfg::multiLabelRef(int n) {
     switch (n) {
         case 2: return &multi2;

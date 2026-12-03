@@ -2168,10 +2168,11 @@ void previewSound(int n) {
     FMODAudioEngine::sharedEngine()->playEffect(path, 1.f, 1.f, 1.f);
 }
 
-// The sound of the window's band (its "Sound" in the band list; none = silent, no band = silent).
+// The sound of the window's band (its "Sound" in the band list; none = silent). A window in a gap of the band
+// list uses the nearest band, like its ring color.
 void playCue(int window, float exact) {
     auto& c = Cfg::get();
-    int band = c.bandFor(window, exact);
+    int band = c.colorBandFor(window, exact);
     if (band < 0) return;
     previewSound(c.bands[band].sound);
 }

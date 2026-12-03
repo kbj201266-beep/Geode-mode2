@@ -23,6 +23,7 @@
 #include <Geode/modify/EditorUI.hpp>
 #include <Geode/modify/PlayerObject.hpp>
 #include <Geode/modify/RingObject.hpp>
+#include <Geode/modify/CCCircleWave.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -453,6 +454,16 @@ class $modify(KtBaseLayer, GJBaseGameLayer) {
         if (kt::path::simulating()) return;
         GJBaseGameLayer::shakeCamera(duration, strength, interval);
     }
+    // pathfinder preview: particles of a pad / orb / portal the dummy uses are made (the game expects them) but
+    // never shown, and they stop at once
+    CCParticleSystemQuad* spawnParticle(char const* plist, int zOrder, tCCPositionType type, CCPoint pos) {
+        auto p = GJBaseGameLayer::spawnParticle(plist, zOrder, type, pos);
+        if (p && kt::path::simulating()) {
+            p->setVisible(false);
+            p->stopSystem();
+        }
+        return p;
+    }
 
     // Physical TPS: one physics step of exactly one tick of `tps` (see getModifiedDelta)
     void tpsTick(double tps) {
@@ -777,6 +788,16 @@ class $modify(KtEffectObject, EffectGameObject) {
         if (kt::layout::blockTrigger(this)) return;
         EffectGameObject::triggerObject(layer, uniqueID, remapKeys);
     }
+    // pathfinder preview: a pad / portal the dummy uses plays no animation, it is only marked as used for the
+    // rest of this preview (Path.cpp puts the real state back afterwards)
+    void triggerActivated(float x) {
+        if (kt::path::simulating()) {
+            this->m_isActivated = true;
+            this->m_activated = true;
+            return;
+        }
+        EffectGameObject::triggerActivated(x);
+    }
 };
 
 class $modify(KtGradientObject, GradientTriggerObject) {
@@ -849,6 +870,28 @@ class $modify(KtRingObject, RingObject) {
     void spawnCircle() {
         if (kt::path::simulating()) return;
         RingObject::spawnCircle();
+    }
+    // the dummy used the orb: no animation, only marked as used for the rest of this preview (Path.cpp puts the
+    // real state back afterwards, so you can always use it)
+    void triggerActivated(float x) {
+        if (kt::path::simulating()) {
+            this->m_isActivated = true;
+            this->m_activated = true;
+            return;
+        }
+        RingObject::triggerActivated(x);
+    }
+};
+
+// Pathfinder preview: EVERY wave effect made while the dummy runs is hidden - the big white circle and the blue
+// rings around an orb / pad / portal. The game makes them right inside its orb / pad / portal code (not only
+// through spawnCircle), and the dummy touched the orb again every frame, so they piled up around it before you
+// even got there. The wave still runs and removes itself as usual, it is just never seen.
+class $modify(KtCircleWave, CCCircleWave) {
+    static CCCircleWave* create(float startRadius, float endRadius, float duration, bool fadeIn, bool easeOut) {
+        auto r = CCCircleWave::create(startRadius, endRadius, duration, fadeIn, easeOut);
+        if (r && kt::path::simulating()) r->setVisible(false);
+        return r;
     }
 };
 

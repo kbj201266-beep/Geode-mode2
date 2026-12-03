@@ -29,10 +29,11 @@ namespace {
         return {static_cast<GLubyte>((v >> 16) & 0xFF), static_cast<GLubyte>((v >> 8) & 0xFF),
                 static_cast<GLubyte>(v & 0xFF)};
     }
-    // the color of a window's band (white when no band fits)
+    // the color of a window's band; a window in a gap of the band list gets the nearest band's color (before:
+    // white - counted rings like 1.352 showed white when no switched-on band covered them)
     ccColor3B colorFor(int w, float exact = -1.f) {
         auto& c = Cfg::get();
-        return rgb(c.bandColor(c.bandFor(w, exact)));
+        return rgb(c.bandColor(c.colorBandFor(w, exact)));
     }
     // the window in frames (counted at the "Frames counted at" TPS) with the decimals set in Counter Settings;
     // whole frames stay a plain number
@@ -391,7 +392,8 @@ namespace {
                 sum += cfg.toFrames(exact > 0.001f ? exact : static_cast<float>(w));
                 ++avgN;
             }
-            int b = cfg.bandFor(w, exact);
+            int b = cfg.colorBandFor(w, exact);         // the same band as the ring's color
+
             if (b >= 0 && b < static_cast<int>(counts.size())) ++counts[b];
         };
         for (auto& r : counter::results()) {

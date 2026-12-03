@@ -82,6 +82,12 @@ struct Cfg {
     }
     int bandOf(float frames) const;
     int bandFor(int ticks, float exactTicks = -1.f) const { return bandOf(toFrames(groupLength(ticks, exactTicks))); }
+    // the band whose COLOR a window gets: its band, or - when it falls into a gap of the band list (no switched-on
+    // band covers it) - the nearest band. Before, such a window was drawn white.
+    int colorBandOf(float frames) const;
+    int colorBandFor(int ticks, float exactTicks = -1.f) const {
+        return colorBandOf(toFrames(groupLength(ticks, exactTicks)));
+    }
     int bandColor(int band) const { return band >= 0 && band < static_cast<int>(bands.size()) ? bands[band].color : 0xFFFFFF; }
 
     static std::vector<Band> defaultBands();

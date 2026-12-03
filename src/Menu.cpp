@@ -1030,7 +1030,7 @@ namespace {
             addToggle("Show Rings", Cfg::get().counterOverlay);   // the circles with the window
             addToggle("Show Results List", Cfg::get().counterList);
             // CBF Count: every edge is measured with the input placed BETWEEN two frames (like Click Between
-            // Frames), to 1/1024 frame - a few extra runs per click. Off: whole frames only; windows counted with
+            // Frames), to 1/4096 frame - a few extra runs per click. Off: whole frames only; windows counted with
             // it show without decimals right away (switch it on again and the decimals are back)
             addToggle("CBF Count", Cfg::get().preciseCount);
             // Count every click: 25+ frame windows (free inputs) get a "25+" ring too - nothing is skipped
@@ -1059,9 +1059,9 @@ namespace {
         void buildCounterSettings() {
             auto& c = Cfg::get();
             addSection("Counter Settings");
-            char const* decNames[3] = {"Frame decimals", "ms decimals", "Hz decimals"};      // 0, 1 or 2
+            char const* decNames[3] = {"Frame decimals", "ms decimals", "Hz decimals"};      // 0, 1, 2 or 3
             for (int k = 0; k < 3; ++k) {
-                m_dec[k] = addChoice(decNames[k], std::to_string(std::clamp(*decRef(k), 0, 2)),
+                m_dec[k] = addChoice(decNames[k], std::to_string(std::clamp(*decRef(k), 0, 3)),
                                      menu_selector(ToolkitMenu::onDecimals), k);
             }
             // 0 = 240
@@ -1102,7 +1102,7 @@ namespace {
             int k = static_cast<CCNode*>(s)->getTag();
             if (k < 0 || k > 2 || !m_dec[k]) return;
             int* v = decRef(k);
-            *v = (std::clamp(*v, 0, 2) + 1) % 3;
+            *v = (std::clamp(*v, 0, 3) + 1) % 4;           // tap: 0 -> 1 -> 2 -> 3 -> 0
             Cfg::get().save();
             if (auto spr = static_cast<ButtonSprite*>(m_dec[k]->getNormalImage()))
                 spr->setString(std::to_string(*v).c_str());

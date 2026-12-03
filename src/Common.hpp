@@ -257,6 +257,12 @@ namespace counter {
         float tickDx = 0.f;       // Split: how far the player moves in one tick (to check the split)
     };
     StepPlan planStep(GJBaseGameLayer* l);
+    // the split tick runs like Click Between Frames: one normal step, only the players' movement is split at
+    // tau (the PlayerObject::update hook takes the split once, the moved input happens in the middle)
+    struct CbfSplit { float tau = 0.5f; bool down = true; bool p1 = true; };
+    void armCbfSplit();                  // before the split tick
+    bool takeCbfSplit(CbfSplit& out);    // player 1's update of that tick: true once
+    void cbfSplitDone();                 // after the split tick
     void splitInject(GJBaseGameLayer* l);
     void splitDone(GJBaseGameLayer* l, StepPlan const& p, int stepsA, int stepsB, float xA0, float xA1);
     double tickSeconds();        // length of one tick at the counting TPS

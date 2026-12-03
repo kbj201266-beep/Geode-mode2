@@ -22,7 +22,7 @@
     X(btnScale, 0.55f) X(btnX, 0.92f) X(btnY, 0.55f) \
     X(hitLine, 0.35f) X(boxFillAlpha, 1.f)
 // cbf1..cbf9: the colors of the old fixed window groups. Only read once, to give the first band list the colors
-// you had picked. decFrames / decMs / decHz: decimals shown (0-2). frameTps: the frames of a window are counted
+// you had picked. decFrames / decMs / decHz: decimals shown (0-3). frameTps: the frames of a window are counted
 // at this TPS (0 = the game's TPS). multiGap: presses this many frames apart or less count as one multi-press.
 #define KT_INTS(X) X(trailLen, 90) X(pathLen, 90) X(trailTicks, 480) \
     X(cbf1, 0xF34D86) X(cbf2, 0xF34F53) X(cbf3, 0xEFAF5F) X(cbf4, 0xF4F789) X(cbf5, 0x96F198) \

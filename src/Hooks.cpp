@@ -21,6 +21,7 @@
 #include <Geode/modify/GameObject.hpp>
 #include <Geode/modify/GameManager.hpp>
 #include <Geode/modify/EditorUI.hpp>
+#include <Geode/modify/PlayerObject.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -87,6 +88,13 @@ namespace {
     // Physical TPS: > 0 while update() runs ONE physics step of exactly this many seconds (see getModifiedDelta)
     double g_tpsStep = 0.0;
     double g_tpsAcc = 0.0;    // real time that has not been stepped yet (Physical TPS)
+
+    // CBF split (counter's decimal windows, see KtPlayer): state of the split tick running right now
+    bool g_cbfMid = false;           // inside the split: player updates go straight to the game
+    bool g_cbfP2Done = false;        // player 2 already moved inside player 1's update this tick (dual)
+    bool g_cbfRot[2] = {false, false};   // the end of the tick finishes these players' rotation with g_cbfRotDt
+    float g_cbfRotDt = 0.f;
+    CCPoint g_cbfStart[2];           // the players' positions at the start of the tick
 
     // one game tick at 240 TPS in GD's time (shorter inside a time warp below 1)
     double vanillaTick(GJBaseGameLayer* l) {
@@ -400,6 +408,8 @@ class $modify(KtBaseLayer, GJBaseGameLayer) {
     }
 
     void processCommands(float dt, bool isHalfTick, bool isLastTick) {
+        g_cbfP2Done = false;                         // (CBF split: see KtPlayer) nothing left from the last tick
+        g_cbfRot[0] = g_cbfRot[1] = false;
         ++g_steps;
         if (!isHalfTick) ++g_fullSteps;
         if (!isHalfTick) {
@@ -505,19 +515,13 @@ class $modify(KtBaseLayer, GJBaseGameLayer) {
                         g_forcedIdle = 0;
                     }
                 } else if (plan.kind == kt::counter::StepPlan::Split) {
-                    auto p1 = this->m_player1;
-                    float x0 = p1 ? p1->getPositionX() : 0.f;
-                    int s0 = g_fullSteps;
-                    g_forcedDelta = plan.a * tick;
-                    GJBaseGameLayer::update(static_cast<float>(g_forcedDelta));
-                    int stepsA = g_fullSteps - s0;
-                    float x1 = p1 ? p1->getPositionX() : 0.f;
-                    kt::counter::splitInject(this);
-                    int s1 = g_fullSteps;
-                    g_forcedDelta = plan.b * tick;
-                    GJBaseGameLayer::update(static_cast<float>(g_forcedDelta));
+                    // the moved input happens at a fraction of this ONE tick, like Click Between Frames: one
+                    // normal game step, only the players' movement is split around the input (KtPlayer below)
+                    kt::counter::armCbfSplit();
+                    g_forcedDelta = tick;
+                    GJBaseGameLayer::update(static_cast<float>(tick));
                     g_forcedDelta = 0.0;
-                    kt::counter::splitDone(this, plan, stepsA, g_fullSteps - s1, x0, x1);
+                    kt::counter::cbfSplitDone();
                 } else if (bypass) {
                     tpsTick(tps);                            // one real tick of your TPS
                 } else {
@@ -590,6 +594,109 @@ class $modify(KtBaseLayer, GJBaseGameLayer) {
                 break;
             }
         }
+    }
+};
+
+// Counter, decimal windows ("CBF Count"): the split tick, done the way Click Between Frames v1.5 does it (its
+// source is open, MIT license). Within ONE normal game step only the players' movement is split around the moved
+// input:
+//   1. a player that is not "buffering" moves the part of the tick before the input; its collisions are checked
+//      once, its rotation follows and its collision log is cleared
+//   2. the input happens
+//   3. it moves the rest of the tick; the rest of its rotation is done where the game rotates the player at the
+//      end of the tick, and its "last position" is the one from the start of the tick
+// A buffering player (a cube in the air, where GD keeps the click for later) does not move in parts: its input
+// acts at the start of the tick, like in CBF. Blocks, triggers and the rest of the level run one normal step.
+// Outside of a counter's split tick nothing here changes anything (also not with the CBF mod installed).
+class $modify(KtPlayer, PlayerObject) {
+    static void onModify(auto& self) {
+        (void)self.setHookPriority("PlayerObject::update", Priority::First);
+    }
+
+    // PlayerObject::resetCollisionLog is inlined on Windows: the same, written out (like CBF)
+    static void clearCollisionLog(PlayerObject* p) {
+        if (p->m_collisionLogTop) p->m_collisionLogTop->removeAllObjects();
+        if (p->m_collisionLogBottom) p->m_collisionLogBottom->removeAllObjects();
+        if (p->m_collisionLogLeft) p->m_collisionLogLeft->removeAllObjects();
+        if (p->m_collisionLogRight) p->m_collisionLogRight->removeAllObjects();
+        p->m_lastCollisionLeft = -1;
+        p->m_lastCollisionRight = -1;
+        p->m_lastCollisionBottom = -1;
+        p->m_lastCollisionTop = -1;
+    }
+
+    void update(float dt) {
+        auto pl = PlayLayer::get();
+        if (g_cbfMid || !pl) {
+            PlayerObject::update(dt);
+            return;
+        }
+        if (this == pl->m_player2 && g_cbfP2Done) {      // already moved together with player 1 this tick
+            g_cbfP2Done = false;
+            return;
+        }
+        kt::counter::CbfSplit sp;
+        if (this != pl->m_player1 || !kt::counter::takeCbfSplit(sp)) {
+            PlayerObject::update(dt);
+            return;
+        }
+        splitTick(pl, dt, sp);
+    }
+
+    void splitTick(PlayLayer* pl, float dt, kt::counter::CbfSplit const& sp) {
+        PlayerObject* p2 = pl->m_player2;
+        bool dual = pl->m_gameState.m_isDualMode && p2;
+        bool click = sp.down;
+        auto rings = [](PlayerObject* p) { return p && p->m_touchingRings && p->m_touchingRings->count() > 0; };
+        // CBF's rule: only these players move in parts, the others are "buffering"
+        auto moving = [&](PlayerObject* p, PlayerObject* other) {
+            return p->m_isOnGround || p->m_isDashing || p->m_isDart || p->m_isBird || p->m_isShip || p->m_isSwing ||
+                   (p->m_isRobot && !click) || (rings(p) && click) || (dual && rings(other) && click);
+        };
+        bool split1 = moving(this, p2);
+        bool split2 = dual && moving(p2, this);
+        bool ground1 = this->m_isOnGround;
+        bool ground2 = dual && p2->m_isOnGround;
+        g_cbfStart[0] = this->getPosition();
+        if (dual) g_cbfStart[1] = p2->getPosition();
+        float a = dt * sp.tau, b = dt * (1.f - sp.tau);
+        auto partBefore = [&](PlayerObject* p, bool startedOnGround) {
+            p->update(a);
+            // (CBF: fixes late inputs on platforms that move down)
+            if ((p->m_yVelocity < 0) != p->m_isUpsideDown) p->m_isOnGround = startedOnGround;
+            pl->checkCollisions(p, (!p->m_isOnSlope || p->m_isDart) ? 0.f : dt, true);
+            p->updateRotation(a);
+            clearCollisionLog(p);
+        };
+        g_cbfMid = true;
+        if (split1) partBefore(this, ground1);
+        if (split2) partBefore(p2, ground2);
+        kt::counter::splitInject(pl);                // the moved input, right at its moment
+        this->update(split1 ? b : dt);
+        if (dual) {
+            p2->update(split2 ? b : dt);
+            g_cbfP2Done = true;                      // the game's own update of player 2 is skipped this tick
+        }
+        g_cbfMid = false;
+        g_cbfRotDt = b;
+        g_cbfRot[0] = split1;
+        g_cbfRot[1] = split2;
+    }
+
+    // the end of the split tick: the rest of the rotation, and the position from the start of the tick
+    void updateRotation(float dt) {
+        if (!g_cbfMid && (g_cbfRot[0] || g_cbfRot[1])) {
+            if (auto pl = PlayLayer::get()) {
+                int i = this == pl->m_player1 ? 0 : this == pl->m_player2 ? 1 : -1;
+                if (i >= 0 && g_cbfRot[i]) {
+                    g_cbfRot[i] = false;
+                    PlayerObject::updateRotation(g_cbfRotDt);
+                    this->m_lastPosition = g_cbfStart[i];
+                    return;
+                }
+            }
+        }
+        PlayerObject::updateRotation(dt);
     }
 };
 

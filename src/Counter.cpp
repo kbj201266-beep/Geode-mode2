@@ -67,13 +67,19 @@ namespace {
     bool isRefine(int side) { return side >= RefDownEarly; }
 
     // Decimal windows: after the whole-frame edge of a side is found (frame N works, N+1 dies), the edge is
-    // searched between them with the input placed BETWEEN two frames, like Click Between Frames: the tick of the
-    // input is split in two physics steps - up to the exact moment, the input, the rest. Only those two steps
-    // differ from a normal run. Binary search, kRefineSteps runs per edge -> 1/1024 frame (about 0.004 ms at
-    // 240 TPS), so all 3 decimals shown are real (like NaN's "(3.451) w/ CBF").
+    // searched between them with the input placed BETWEEN two frames, exactly like Click Between Frames: the
+    // tick of the input runs as one normal game step, only the players' movement is split - up to the exact
+    // moment, the input, the rest (a buffering player, e.g. a cube in the air, gets the input at the start of the
+    // tick, like in CBF). Binary search, kRefineSteps runs per edge -> 1/4096 frame (about 0.001 ms at 240 TPS),
+    // so all 3 decimals shown are real (like NaN's "(3.451) w/ CBF").
+    // How the decimal window relates to the whole-frame one: whole = N frames that work (N = early + late + 1);
+    // CBF = the length of the time span that works (early + late + both decimal parts), always within N - 1 and
+    // N + 1. A click that CBF buffers has whole steps only, so there CBF = whole.
     // (Before, the decimal runs asked the game for 8 small steps per frame, but GD rounds every update to whole
     // 1/240 s ticks - nothing was really split and the decimals came out in coarse 1/8 steps like .38 / .50.)
-    constexpr int kRefineSteps = 10;
+    // 12 halvings: each edge to 1/4096 frame, so the window (two edges) is right to about 0.0003 frame and a 3rd
+    // decimal shown is real (before: 10 halvings, 1/1024 frame - the 3rd decimal could be off by 1)
+    constexpr int kRefineSteps = 12;
     constexpr int kConverge = 4;         // a shifted run that matches the unshifted one this many ticks: survived
 
     constexpr int kSurvive = 120;        // the first (unchanged) run plays this many ticks past the last input
@@ -1037,7 +1043,7 @@ namespace {
             s.refMid = (s.refLo + s.refHi) * 0.5f;
             return;
         }
-        // the edge lies between refLo and refHi (1/1024 frame apart): take the middle
+        // the edge lies between refLo and refHi (1/4096 frame apart): take the middle
         fracOf(s.results[s.k], s.dir) = (s.refLo + s.refHi) * 0.5f * static_cast<float>(s.unit);   // in ticks
         nextSide();
     }
@@ -1526,10 +1532,10 @@ bool holdForCard() { return s.cardHold; }
 void releaseCardHold() { s.cardHold = false; }
 
 // Decimal trials: what the counting burst runs next. Normal ticks up to the tick of a moved input, then that ONE
-// tick split exactly like tick splitting / Click Between Frames: [tick, tick+tau), the input, [tick+tau, tick+1).
-// GD's update() runs max(1, round(time x 240)) steps of time / steps each (read from the game), so a part of a
-// tick of any length runs as one step of exactly that length. Before, the split used steps of 1 to 1.5 ticks
-// (to stay above half a tick), which bent the physics around the input and moved the decimals.
+// tick with the input at tau, exactly like Click Between Frames: one normal game step in which only the players'
+// movement is split around the input (armCbfSplit / takeCbfSplit, Hooks.cpp KtPlayer). Before v1.10.9 the tick
+// was run as two whole game steps, so blocks, triggers and collisions ran twice and the decimals did not match
+// CBF (or the whole-frame count).
 StepPlan planStep(GJBaseGameLayer* l) {
     StepPlan p;
     if (!active() || !s.refining || s.needReset || s.splitBroken) return p;
@@ -1557,7 +1563,46 @@ StepPlan planStep(GJBaseGameLayer* l) {
     return p;
 }
 
-// between the two steps of a split tick: the moved input happens now
+// ---- CBF split (decimal windows, "CBF Count") ----
+// The moved input happens at a fraction tau of ONE physics tick, exactly the way Click Between Frames (v1.5,
+// open source, MIT) does it: the tick runs as one normal game step, and only the players' movement is split
+// around the input (Hooks.cpp, PlayerObject::update). Before, the tick was run as two whole game steps (a and
+// b ticks long): blocks, triggers and collisions then ran twice, the decimals did not line up with the whole
+// frames and came out different from counters that follow CBF.
+namespace {
+    bool g_cbfArmed = false, g_cbfTaken = false;
+    CbfSplit g_cbf;
+}
+void armCbfSplit() {
+    g_cbfArmed = g_cbfTaken = false;
+    if (s.splitIdx >= s.splits.size()) return;
+    auto const& sp = s.splits[s.splitIdx];
+    g_cbf.tau = std::clamp(sp.tau, 1e-4f, 0.9999f);
+    g_cbf.down = sp.down;
+    g_cbf.p1 = sp.p1;
+    g_cbfArmed = true;
+}
+bool takeCbfSplit(CbfSplit& out) {
+    if (!g_cbfArmed || g_cbfTaken || !active()) return false;
+    g_cbfTaken = true;
+    out = g_cbf;
+    return true;
+}
+// after the split tick: the players' update really took the split (else the result is unknown)
+void cbfSplitDone() {
+    bool ok = g_cbfArmed && g_cbfTaken;
+    g_cbfArmed = g_cbfTaken = false;
+    if (!ok) {
+        static int s_logged = 0;
+        if (s_logged++ < 5) log::warn("[counter] decimal step: the player did not move this tick - this edge stays whole frames");
+        s.splitBroken = true;
+        return;
+    }
+    ++s.splitIdx;
+    s.lastXFrame = -1;
+}
+
+// in the middle of the split tick: the moved input happens now
 void splitInject(GJBaseGameLayer* l) {
     if (s.splitIdx >= s.splits.size()) return;
     auto const& sp = s.splits[s.splitIdx];

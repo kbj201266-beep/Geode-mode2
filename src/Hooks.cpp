@@ -22,6 +22,7 @@
 #include <Geode/modify/GameManager.hpp>
 #include <Geode/modify/EditorUI.hpp>
 #include <Geode/modify/PlayerObject.hpp>
+#include <Geode/modify/RingObject.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -447,6 +448,12 @@ class $modify(KtBaseLayer, GJBaseGameLayer) {
         if (button == 1 && !g_fastForward && (ktIsLevel() || ktIsEditor())) kt::hitbox::onClick(this, down, isPlayer1);
     }
 
+    // pathfinder preview: a pad / orb / portal the dummy uses never shakes the camera
+    void shakeCamera(float duration, float strength, float interval) {
+        if (kt::path::simulating()) return;
+        GJBaseGameLayer::shakeCamera(duration, strength, interval);
+    }
+
     // Physical TPS: one physics step of exactly one tick of `tps` (see getModifiedDelta)
     void tpsTick(double tps) {
         g_tpsStep = std::clamp(static_cast<double>(m_gameState.m_timeWarp), 0.05, 1.0) / tps;
@@ -683,6 +690,33 @@ class $modify(KtPlayer, PlayerObject) {
         g_cbfRot[1] = split2;
     }
 
+    // Pathfinder: the preview dummy uses orbs, pads and portals (so its line follows them), but none of their
+    // effects may show in the level - before, they lit up while you were only getting close to them
+    void playBumpEffect(int type, GameObject* obj) {
+        if (kt::path::simulating()) return;
+        PlayerObject::playBumpEffect(type, obj);
+    }
+    void spawnPortalCircle(ccColor3B color, float radius) {
+        if (kt::path::simulating()) return;
+        PlayerObject::spawnPortalCircle(color, radius);
+    }
+    void spawnCircle() {
+        if (kt::path::simulating()) return;
+        PlayerObject::spawnCircle();
+    }
+    void spawnDualCircle() {
+        if (kt::path::simulating()) return;
+        PlayerObject::spawnDualCircle();
+    }
+    void playSpiderDashEffect(CCPoint from, CCPoint to) {
+        if (kt::path::simulating()) return;
+        PlayerObject::playSpiderDashEffect(from, to);
+    }
+    void incrementJumps() {
+        if (kt::path::simulating()) return;      // the dummy's jumps are not your jumps (stats)
+        PlayerObject::incrementJumps();
+    }
+
     // the end of the split tick: the rest of the rotation, and the position from the start of the tick
     void updateRotation(float dt) {
         if (!g_cbfMid && (g_cbfRot[0] || g_cbfRot[1])) {
@@ -802,6 +836,19 @@ class $modify(KtLayoutObject, GameObject) {
     void setVisible(bool visible) {
         if (visible && kt::layout::hideObject(this)) visible = false;
         GameObject::setVisible(visible);
+    }
+    // pathfinder preview: a portal / pad the dummy uses does not shine
+    void playShineEffect() {
+        if (kt::path::simulating()) return;
+        GameObject::playShineEffect();
+    }
+};
+
+// Pathfinder preview: an orb the dummy uses shows no circle (the jump itself still happens for the dummy)
+class $modify(KtRingObject, RingObject) {
+    void spawnCircle() {
+        if (kt::path::simulating()) return;
+        RingObject::spawnCircle();
     }
 };
 

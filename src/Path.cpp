@@ -1,19 +1,29 @@
 // Pathfinder: steps a dummy copy of the player forward twice - once holding, once released - and draws both
-// trajectories (green = hold, red = release). Recomputed every frame and drawn tick by tick, so it is smooth.
+// trajectories (green = hold, red = release).
 //
 // The dummy is an exact copy of the real player (every physics field, see PlayerState.hpp) and uses the game's
-// own collision, so it reacts to blocks, slopes, pads, orbs, speed portals and gravity portals like the real
-// player would. Things that would change the REAL level are switched off for the moment of the preview:
-//   - gamemode / dual / mirror portals (they move the ground, split the screen or flip it) - the line ends there,
-//   - coins, keys and touch triggers (they would be collected / fired),
+// own collision, so it reacts to blocks, slopes, pads, orbs, speed / gravity / size portals like the real player
+// would - the line goes on through them (an orb is used by the hold line, the released line flies through it).
+// Nothing of that reaches the real level (v1.10.12):
+//   - while the dummy runs, every effect of the things it uses is switched off in Hooks.cpp: the orb's circle,
+//     the pad's bump effect, portal circles and shine, dash effects, camera shake, the jump counter. Before
+//     (up to v1.10.10) these effects really played when the dummy reached an orb / pad / portal, so they lit up
+//     while you were only getting close to them.
+//   - objects' "activated" flags (orb / pad used) and the level's last-portal memory are saved before and put
+//     back after, so the real player can always use them.
+//   - portals that change the whole level (game mode, dual, mirror, teleport: they move the ground and camera
+//     in code that cannot be switched off) end the line, the line stops there.
+//   - coins, keys, touch triggers and the toggle orb are ignored (they would be collected / fired).
 //   - breakable blocks act as normal blocks (they would break).
-// Objects' "activated" flags and the level's last-portal memory are saved before and put back after, and the
-// dummy plays no effects or sounds.
+//
+// Speed: the dummy only runs while the line is on screen (it stops at the screen edge - the rest would not be
+// seen), and the lines are worked out every second frame.
 //
 // GD's physics works in "60 fps frame" units: one 240 TPS tick is dt = 0.25.
 #include "Common.hpp"
 #include "PlayerState.hpp"
 #include <algorithm>
+#include <cmath>
 
 using namespace geode::prelude;
 
@@ -27,6 +37,7 @@ namespace {
     PlayLayer* g_owner = nullptr;
     CCDrawNode* g_node = nullptr;
     std::vector<CCPoint> g_hold, g_free;
+    unsigned g_frame = 0;
 
     // every object that is not a plain block / slope / spike / decoration, sorted by x
     std::vector<GameObject*> g_inter;
@@ -34,8 +45,7 @@ namespace {
     bool g_built = false;
 
     // Everything the preview can change on a real object. Orbs, pads and portals remember that they were used
-    // (m_activated / m_activatedByPlayer1/2); before, only m_isActivated was put back, so after the preview had
-    // touched an orb or pad the real player could not use it any more and the level state was off.
+    // (m_activated / m_activatedByPlayer1/2): all of it is put back after the preview.
     struct Saved {
         GameObject* obj;
         EnhancedGameObject* enh;      // null for plain objects
@@ -44,7 +54,8 @@ namespace {
         bool enhActivated, byP1, byP2;
     };
     std::vector<Saved> g_saved;
-    std::vector<GameObject*> g_enders;      // gamemode / dual / mirror portals inside the preview range
+    // portals that change the whole level, inside the preview range: the line ends where the dummy reaches one
+    std::vector<GameObject*> g_enders;
 
     bool isBlock(GameObjectType t) {
         switch (t) {
@@ -71,25 +82,27 @@ namespace {
                   [](GameObject* a, GameObject* b) { return a->getPositionX() < b->getPositionX(); });
     }
 
-    // portals that change the whole level (ground position, dual screen, mirror): the preview ends there
-    bool endsPreview(int id) {
-        switch (id) {
+    // portals that change the whole level (ground position, dual screen, mirror, teleport): the line ends there
+    bool endsPreview(GameObject* o) {
+        if (objinfo::isTeleportPortal(o)) return true;
+        switch (o->m_objectID) {
             case 12: case 13: case 47: case 111: case 660: case 745: case 1331: case 1933:   // gamemodes
             case 286: case 287:                                                              // dual
             case 45: case 46:                                                                // mirror
+            case 3027:                                                                       // teleport orb
                 return true;
             default: return false;
         }
     }
-    // objects the dummy must never touch at all
-    bool untouchable(GameObject* o) {
+    // objects the dummy must never touch at all (no end of the line either)
+    bool ignored(GameObject* o) {
         if (o->m_isTrigger) return true;                                  // touch triggers would fire
         switch (o->m_objectID) {
             case 142: case 1329:                                          // secret / user coins
             case 1275: case 1587: case 1588: case 1589: case 1598: case 1614:   // keys / collectibles
             case 1594:                                                    // toggle orb (switches groups on/off)
                 return true;
-            default: return endsPreview(o->m_objectID);
+            default: return false;
         }
     }
 
@@ -108,9 +121,15 @@ namespace {
                 sv.byP2 = sv.enh->m_activatedByPlayer2;
             }
             g_saved.push_back(sv);
-            if (o->m_objectType == GameObjectType::Breakable) o->m_objectType = GameObjectType::Solid;
-            else if (untouchable(o)) o->m_objectType = GameObjectType::Decoration;
-            if (endsPreview(o->m_objectID)) g_enders.push_back(o);
+            if (o->m_objectType == GameObjectType::Breakable) {
+                o->m_objectType = GameObjectType::Solid;                 // acts like a block, does not break
+            } else if (endsPreview(o)) {
+                o->m_objectType = GameObjectType::Decoration;            // never used, the line ends there
+                g_enders.push_back(o);
+            } else if (ignored(o)) {
+                o->m_objectType = GameObjectType::Decoration;
+            }
+            // orbs, pads, speed / gravity / size portals stay as they are: the dummy uses them (no effects)
         }
     }
     void unprotect() {
@@ -137,7 +156,26 @@ namespace {
         return false;
     }
 
-    void run(PlayLayer* pl, PlayerObject* real, bool hold, int steps, std::vector<CCPoint>& pts) {
+    // the part of the level that is on screen (the line is only worked out where it can be seen)
+    void viewRect(PlayLayer* pl, float& x0, float& x1, float& y0, float& y1) {
+        auto win = CCDirector::get()->getWinSize();
+        auto a = pl->m_objectLayer->convertToNodeSpace(CCPoint(0.f, 0.f));
+        auto b = pl->m_objectLayer->convertToNodeSpace(CCPoint(win.width, win.height));
+        x0 = std::min(a.x, b.x);
+        x1 = std::max(a.x, b.x);
+        y0 = std::min(a.y, b.y);
+        y1 = std::max(a.y, b.y);
+        if (!std::isfinite(x0) || !std::isfinite(x1) || x1 - x0 > 60000.f) {
+            float px = pl->m_player1->getPositionX();
+            x0 = px - 600.f;
+            x1 = px + 1200.f;
+            y0 = -1e9f;
+            y1 = 1e9f;
+        }
+    }
+
+    void run(PlayLayer* pl, PlayerObject* real, bool hold, int steps, float x0, float x1, float y0, float y1,
+             std::vector<CCPoint>& pts) {
         pts.clear();
         g_fake->copyAttributes(real);
         copyPlayer(g_fake, real);              // exact physics copy of the real player
@@ -154,8 +192,11 @@ namespace {
         for (int i = 0; i < steps && !g_simDead; ++i) {
             g_fake->update(kTick);
             pl->checkCollisions(g_fake, kTick, false);
-            pts.push_back(g_fake->getPosition());
+            auto p = g_fake->getPosition();
+            pts.push_back(p);
             if (hitsEnder()) break;
+            // off screen: the rest of the line could not be seen anyway
+            if (p.x > x1 + 40.f || p.x < x0 - 40.f || p.y > y1 + 120.f || p.y < y0 - 120.f) break;
         }
     }
 
@@ -226,17 +267,24 @@ void update(PlayLayer* pl) {
         g_node = kt::newDrawNode();
         pl->m_objectLayer->addChild(g_node, 9998);
     }
-    if (!g_node->isVisible()) g_node->setVisible(true);
+    bool wasHidden = !g_node->isVisible();
+    if (wasHidden) g_node->setVisible(true);
+
+    // every second frame is enough for a smooth line (the line just switched on: worked out at once)
+    bool now = wasHidden || (++g_frame & 1) == 0 || g_hold.empty();
+    if (!now) return;
 
     ensureCache(pl);
     int steps = std::max(10, c.pathLen) * 4;   // length is in 60 fps frames -> 4 ticks each
+    float x0, x1, y0, y1;
+    viewRect(pl, x0, x1, y0, y1);
     float px = pl->m_player1->getPositionX();
     // what the level remembers about the last portal is restored too
     auto lastPortal1 = pl->m_gameState.m_lastActivatedPortal1;
     auto lastPortal2 = pl->m_gameState.m_lastActivatedPortal2;
-    protect(px - 150.f, px + steps * kTick * 12.f + 150.f);
-    run(pl, pl->m_player1, true, steps, g_hold);
-    run(pl, pl->m_player1, false, steps, g_free);
+    protect(std::min(px, x0) - 150.f, std::min(px + steps * kTick * 12.f, x1 + 40.f) + 150.f);
+    run(pl, pl->m_player1, true, steps, x0, x1, y0, y1, g_hold);
+    run(pl, pl->m_player1, false, steps, x0, x1, y0, y1, g_free);
     unprotect();
     pl->m_gameState.m_lastActivatedPortal1 = lastPortal1;
     pl->m_gameState.m_lastActivatedPortal2 = lastPortal2;

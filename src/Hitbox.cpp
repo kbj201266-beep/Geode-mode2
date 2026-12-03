@@ -111,15 +111,31 @@ namespace {
     std::vector<GameObject*> g_sorted;
     int g_sortTick = 0;
 
-    bool byX(GameObject* a, GameObject* b) { return a->getPositionX() < b->getPositionX(); }
+    // Moving objects (move triggers) change their x: the order is checked once a second. Every x is read ONCE
+    // (before, the full sort asked every object for its x again in every comparison - on big levels a hitch
+    // every second), and when nothing moved out of order (most levels) nothing is sorted at all.
+    void resortByX() {
+        static std::vector<std::pair<float, GameObject*>> keyed;
+        keyed.clear();
+        keyed.reserve(g_sorted.size());
+        bool inOrder = true;
+        float prev = -1e30f;
+        for (auto o : g_sorted) {
+            float x = o->getPositionX();
+            if (x < prev) inOrder = false;
+            prev = x;
+            keyed.emplace_back(x, o);
+        }
+        if (inOrder) return;
+        std::stable_sort(keyed.begin(), keyed.end(),
+                         [](auto const& a, auto const& b) { return a.first < b.first; });
+        for (size_t i = 0; i < keyed.size(); ++i) g_sorted[i] = keyed[i].second;
+    }
 
     void ensureCache(GJBaseGameLayer* pl) {
         unsigned n = pl->m_objects ? pl->m_objects->count() : 0;
         if (pl == g_owner && n == g_count) {
-            // moving objects (move triggers) change their x: keep the order right so none are missed.
-            // A full sort once a second has a fixed cost (an insertion sort could freeze the game when many
-            // objects move far).
-            if (++g_sortTick % 60 == 0) std::sort(g_sorted.begin(), g_sorted.end(), byX);
+            if (++g_sortTick % 60 == 0) resortByX();
             return;
         }
         g_owner = pl;
@@ -130,7 +146,7 @@ namespace {
         for (auto obj : CCArrayExt<GameObject*>(pl->m_objects)) {
             if (obj && kindOf(obj) != Kind::Skip) g_sorted.push_back(obj);
         }
-        std::sort(g_sorted.begin(), g_sorted.end(), byX);
+        resortByX();
     }
 
     CCRect objRect(GameObject* o);
@@ -194,23 +210,31 @@ namespace {
         return g_node;
     }
 
-    // QOLMod style: thin outline (Line width, 0.35 by default), filled only when "Fill hitboxes" is on
-    void poly(CCDrawNode* n, std::vector<CCPoint> const& v, ccColor3B c, bool fill, float alpha = 1.f) {
+    // QOLMod style: thin outline (Line width, 0.35 by default), filled only when "Fill hitboxes" is on.
+    // Takes plain points (no list made per box: hundreds of boxes are drawn every frame).
+    void polyN(CCDrawNode* n, CCPoint const* v, unsigned count, ccColor3B c, bool fill, float alpha = 1.f) {
+        if (count < 3) return;
         auto& cfg = Cfg::get();
         ccColor4F border{c.r / 255.f, c.g / 255.f, c.b / 255.f, alpha};
         bool doFill = fill || cfg.hitboxFill;
         ccColor4F fillC{border.r, border.g, border.b, doFill ? std::clamp(cfg.boxFillAlpha, 0.f, 1.f) * alpha : 0.f};
-        n->drawPolygon(const_cast<CCPoint*>(v.data()), static_cast<unsigned>(v.size()), fillC,
-                       std::clamp(cfg.hitLine, 0.05f, 4.f), border);
+        n->drawPolygon(const_cast<CCPoint*>(v), count, fillC, std::clamp(cfg.hitLine, 0.05f, 4.f), border);
+    }
+    void poly(CCDrawNode* n, std::vector<CCPoint> const& v, ccColor3B c, bool fill, float alpha = 1.f) {
+        polyN(n, v.data(), static_cast<unsigned>(v.size()), c, fill, alpha);
+    }
+    // the 4 corners of a box with the outline drawn INSIDE it, into out[4]
+    void rectIn(CCRect const& r, float w, CCPoint* out) {
+        float ix = std::min(w, r.size.width / 4.f), iy = std::min(w, r.size.height / 4.f);
+        float x0 = r.origin.x + ix, y0 = r.origin.y + iy, x1 = r.getMaxX() - ix, y1 = r.getMaxY() - iy;
+        out[0] = CCPoint(x0, y0);
+        out[1] = CCPoint(x1, y0);
+        out[2] = CCPoint(x1, y1);
+        out[3] = CCPoint(x0, y1);
     }
 
     std::vector<CCPoint> corners(CCRect const& r) {
         return {{r.getMinX(), r.getMinY()}, {r.getMaxX(), r.getMinY()}, {r.getMaxX(), r.getMaxY()}, {r.getMinX(), r.getMaxY()}};
-    }
-    // the outline drawn INSIDE the box (not half outside), so the drawn box is exactly the hitbox
-    std::vector<CCPoint> cornersIn(CCRect const& r, float w) {
-        float ix = std::min(w, r.size.width / 4.f), iy = std::min(w, r.size.height / 4.f);
-        return corners({r.origin.x + ix, r.origin.y + iy, r.size.width - 2 * ix, r.size.height - 2 * iy});
     }
     float lineW() { return std::clamp(Cfg::get().hitLine, 0.05f, 4.f); }
 
@@ -265,7 +289,10 @@ namespace {
             CCPoint c(r.getMidX(), r.getMidY());
             float rad = o->m_objectRadius * std::max(std::fabs(o->getScaleX()), std::fabs(o->getScaleY()));
             std::vector<CCPoint> pts;
-            constexpr int seg = 120;          // smooth circles (like QOLMod)
+            // as many corners as the circle's size needs to look round (before: always 120 - a screen full of
+            // saws was thousands of points every frame, and each hitborder hull sorted 480 of them)
+            int seg = std::clamp(static_cast<int>(rad * 0.8f), 24, 72);
+            pts.reserve(static_cast<size_t>(seg));
             for (int i = 0; i < seg; ++i) {
                 float a = 6.2831853f * i / seg;
                 pts.push_back(CCPoint(c.x + rad * std::cos(a), c.y + rad * std::sin(a)));
@@ -370,7 +397,10 @@ namespace {
     void drawAreas(CCDrawNode* n, std::vector<Area> const& areas, float bw, float fillA,
                    ccColor4F redFill = kRedFill) {
         if (areas.empty()) return;
-        std::vector<float> xs, ys;
+        // the work lists are kept from frame to frame (no new memory every frame)
+        static std::vector<float> xs, ys;
+        xs.clear();
+        ys.clear();
         xs.reserve(areas.size() * 2);
         ys.reserve(areas.size() * 2);
         for (auto& a : areas) {
@@ -404,7 +434,8 @@ namespace {
         auto idx = [](std::vector<float> const& v, float x) {
             return static_cast<int>(std::lower_bound(v.begin(), v.end(), x - 0.005f) - v.begin());
         };
-        std::vector<uint8_t> cell(static_cast<size_t>(nx) * ny, 0);
+        static std::vector<uint8_t> cell;
+        cell.assign(static_cast<size_t>(nx) * ny, 0);
         auto at = [&](int i, int j) -> uint8_t& { return cell[static_cast<size_t>(j) * nx + i]; };
         for (auto& a : areas) {
             int x0 = idx(xs, a.r.getMinX()), x1 = idx(xs, a.r.getMaxX());
@@ -419,13 +450,14 @@ namespace {
         // fill: cells become as few rectangles as possible (a row run is stacked onto the run above it when
         // both have the same x range and color), so no two quads share an edge or overlap.
         struct Open { int s, e, j0; uint8_t v; };
-        std::vector<Open> open;
+        static std::vector<Open> open, next;
+        open.clear();
         auto flush = [&](Open const& o, int jEnd) {
             CCPoint q[4] = {{xs[o.s], ys[o.j0]}, {xs[o.e], ys[o.j0]}, {xs[o.e], ys[jEnd]}, {xs[o.s], ys[jEnd]}};
             n->drawPolygon(q, 4, fills[o.v], 0.f, fills[o.v]);
         };
         for (int j = 0; j < ny; ++j) {
-            std::vector<Open> next;
+            next.clear();
             int i = 0;
             while (i < nx) {
                 uint8_t v = at(i, j);
@@ -439,7 +471,7 @@ namespace {
                 next.push_back(cur);
             }
             for (auto& o : open) if (o.j0 >= 0) flush(o, j);
-            open = std::move(next);
+            open.swap(next);
         }
         for (auto& o : open) flush(o, ny);
 
@@ -515,8 +547,12 @@ namespace {
 
         // Straight boxes go into the merged grid. Slopes and tilted objects are not rectangles, so they get
         // their exact grown shape as a polygon instead (blue ones under the grid, red/green ones on top).
-        std::vector<Area> areas;
-        std::vector<std::vector<CCPoint>> blueP, greenP, redP;
+        static std::vector<Area> areas;                  // kept from frame to frame (no new memory per frame)
+        static std::vector<std::vector<CCPoint>> blueP, greenP, redP;
+        areas.clear();
+        blueP.clear();
+        greenP.clear();
+        redP.clear();
         float x0, x1;
         viewRange(pl, x0, x1);
         forNear(x0, x1, [&](GameObject* obj) {
@@ -619,9 +655,12 @@ namespace {
             }
         } else if (o->m_orientedBox) {
             auto& c = o->m_orientedBox->m_corners;   // std::array<CCPoint, 4> in 2.2091
-            poly(n, std::vector<CCPoint>(c.begin(), c.end()), col, false, alpha);
+            CCPoint q[4] = {c[0], c[1], c[2], c[3]};
+            polyN(n, q, 4, col, false, alpha);
         } else {
-            poly(n, cornersIn(o->getObjectRect(), lineW()), col, false, alpha);
+            CCPoint q[4];
+            rectIn(o->getObjectRect(), lineW(), q);
+            polyN(n, q, 4, col, false, alpha);
         }
     }
 
@@ -631,10 +670,14 @@ namespace {
         if (!p) return;
         if (p->m_orientedBox) {
             auto& c = p->m_orientedBox->m_corners;
-            poly(n, std::vector<CCPoint>(c.begin(), c.end()), kPlayerRotCol, false, alpha);
+            CCPoint q[4] = {c[0], c[1], c[2], c[3]};
+            polyN(n, q, 4, kPlayerRotCol, false, alpha);
         }
-        poly(n, cornersIn(playerOuter(p), lineW()), kPlayerCol, false, alpha);
-        poly(n, cornersIn(playerInner(p), lineW()), kSolidCol, false, alpha);
+        CCPoint q[4];
+        rectIn(playerOuter(p), lineW(), q);
+        polyN(n, q, 4, kPlayerCol, false, alpha);
+        rectIn(playerInner(p), lineW(), q);
+        polyN(n, q, 4, kSolidCol, false, alpha);
     }
 
     // ---- hitbox trail ----

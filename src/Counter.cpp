@@ -40,6 +40,7 @@
 #include <climits>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <map>
 #include <sstream>
@@ -746,7 +747,8 @@ namespace {
     }
 
     // A free replay name made from the level's name: "Level", then "Level (1)", "Level (2)" ...
-    std::string uniqueLevelName() {
+    // (suffix: Pathfinder v2 names its replays "Level bot", "Level bot (1)" ...)
+    std::string uniqueLevelName(char const* suffix = "") {
         // the level name is remembered on entering (the level may already be going away here)
         std::string base = s.levelName.empty() ? std::string("replay") : s.levelName;
         std::string name;
@@ -755,7 +757,10 @@ namespace {
         }
         while (!name.empty() && name.back() == ' ') name.pop_back();
         if (name.empty()) name = "replay";
-        if (name.size() > 24) name.resize(24);
+        size_t room = 24 - std::min<size_t>(std::strlen(suffix), 12);
+        if (name.size() > room) name.resize(room);
+        while (!name.empty() && name.back() == ' ') name.pop_back();
+        name += suffix;
         refreshList();
         std::string unique = name;
         for (int i = 1; std::find(s.names.begin(), s.names.end(), unique) != s.names.end(); ++i)
@@ -765,8 +770,8 @@ namespace {
 
     // Every recording is saved as a NEW replay named after the level (an existing one is never overwritten),
     // and that replay gets selected, so the window counter counts what you just recorded.
-    void selectLevelReplay() {
-        std::string name = uniqueLevelName();
+    void selectLevelReplay(char const* suffix = "") {
+        std::string name = uniqueLevelName(suffix);
         (void)utils::file::writeString(replayPath(name), "");
         Mod::get()->setSavedValue<std::string>("replayName", name);
         refreshList();
@@ -1689,6 +1694,62 @@ void refineUnsupported(double scale) {
 // the current physics tick (GD's progress counter / its step), for other tools that count in ticks
 int tickOf(GJBaseGameLayer* l) { return l ? rawFrame(l) : 0; }
 
+// Pathfinder v2 searches instead of beforeStep running: the tick size is still learned every step
+void learn(GJBaseGameLayer* l) {
+    if (l) learnStep(l);
+}
+
+// Pathfinder v2 found a way: it becomes a new replay "<level> bot" - its clicks and its whole path (one entry per
+// tick, the same as a recording) - and the replay bot plays it at once, after a restart that is not one of
+// your attempts.
+std::string adoptBotReplay(std::vector<Input> const& inputs, std::vector<BotTick> const& track, int tps) {
+    if (active()) return "not saved - the counter is counting";
+    finishRecording();
+    s.macro = inputs;
+    s.track.clear();
+    s.track.resize(track.size());
+    for (size_t i = 0; i < track.size(); ++i) {
+        for (int j = 0; j < 2; ++j) {
+            auto& d = s.track[i].p[j];
+            d.ok = track[i].ok[j];
+            d.x = track[i].x[j];
+            d.y = track[i].y[j];
+            d.rot = track[i].rot[j];
+            d.yv = track[i].yv[j];
+        }
+    }
+    // every input also knows where its player was (like a recording: counting can use it)
+    for (auto& in : s.macro) {
+        if (in.frame < 0 || static_cast<size_t>(in.frame) >= s.track.size()) continue;
+        auto const& sn = s.track[static_cast<size_t>(in.frame)].p[in.p1 ? 0 : 1];
+        if (!sn.ok) continue;
+        in.fix = true;
+        in.x = sn.x;
+        in.y = sn.y;
+        in.rot = sn.rot;
+        in.yv = sn.yv;
+    }
+    s.replayTps = std::clamp(tps, 240, kMaxTps);
+    buildClicks();
+    s.path.clear();
+    buildCues();
+    selectLevelReplay(" bot");
+    autosave();
+    syncTrial();
+    s.mode = Mode::Playback;
+    s.recording = s.armed = false;
+    s.cursor = 0;
+    applyReplayTps();
+    s.restartAfter = PlayLayer::get() != nullptr;      // the level restarts and the bot plays the way
+    s.quietRestart = true;                             // ... without adding an attempt
+    std::string name = hasSelection() ? s.names[s.sel] : std::string("?");
+    s.msg = "Pathfinder v2: \"" + name + "\" - " + std::to_string(s.clicks.size()) + " clicks, playing";
+    ++s.version;
+    log::info("[counter] Pathfinder v2 way saved as \"{}\": {} inputs, {} ticks at {} TPS", name, s.macro.size(),
+              s.track.size(), s.replayTps);
+    return "saved as \"" + name + "\", the bot plays it now";
+}
+
 bool onComplete(PlayLayer*) {
     if (s.recording) {
         finishRecording(true);
@@ -1854,6 +1915,7 @@ std::string suggestedReplayName() { return uniqueLevelName(); }
 // and the returned message says exactly what happens.
 std::string startCounting() {
     if (active()) return "Already counting";
+    if (bot::searching()) return "Pathfinder v2 is searching - stop it first";
     finishRecording();                   // Record mode: save what was recorded (the furthest attempt)
     if (s.mode != Mode::Disabled) s.mode = Mode::Disabled;    // no Record / Playback while counting
     if (!loadSelected() && s.macro.empty()) {

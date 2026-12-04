@@ -64,7 +64,7 @@ void onStep(GJBaseGameLayer* l) {
     auto pl = PlayLayer::get();
     bool run = c.autoclicker && pl && static_cast<GJBaseGameLayer*>(pl) == l && !pl->m_isPaused &&
                !pl->m_hasCompletedLevel && pl->m_player1 && !pl->m_player1->m_isDead && !counter::isCounting() &&
-               !counter::botPlaying();
+               !counter::botPlaying() && !bot::searching();
     bool dual = pl && pl->m_gameState.m_isDualMode;
     Inj inj;
     if (!run) {
@@ -100,7 +100,7 @@ namespace {
         auto& c = Cfg::get();
         return c.noclip || (c.speedhack && c.speed != 1.f) || (c.tpsBypass && c.tps != 240.f) || c.hitboxes ||
                c.playerHitbox || c.hitboxTrail || c.hitborders || c.pathfinder || c.layoutMode || c.autoclicker ||
-               counter::botPlaying() || counter::isCounting();
+               counter::botPlaying() || counter::isCounting() || bot::searching();
     }
 }
 
@@ -134,6 +134,7 @@ std::string toolsOnList() {
     add(c.pathfinder, "Pathfinder");
     add(c.layoutMode, "Layout mode");
     add(counter::botPlaying(), "Bot playback");
+    add(bot::searching(), "Pathfinder v2");
     return s;
 }
 
@@ -248,7 +249,7 @@ namespace kt::practice {
 // player actually is: the level time restored from the checkpoint, plus the song start offset.
 void sync(PlayLayer* pl) {
     if (!Cfg::get().practiceSync || !pl->m_isPracticeMode || !pl->m_player1) return;
-    if (counter::isCounting()) return;
+    if (counter::isCounting() || bot::searching()) return;     // (thousands of respawns: no music seeking)
     double t = pl->m_gameState.m_levelTime;
     double offset = pl->m_levelSettings ? pl->m_levelSettings->m_songOffset : 0.0;
     unsigned ms = static_cast<unsigned>(std::max(0.0, (t + offset) * 1000.0));

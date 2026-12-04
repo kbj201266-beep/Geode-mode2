@@ -124,13 +124,13 @@ namespace {
         }
 
         // Hidden while you play a level (normal or practice) and while the menu is open. Shown when you pause,
-        // on the level-complete screen - and while the window counter runs (you are not playing then), so
-        // Stop can always be reached.
+        // on the level-complete screen - and while the window counter or Pathfinder v2 runs (you are not playing
+        // then), so Stop can always be reached.
         void tick(float) {
             bool hide = isOpen();
             if (auto pl = PlayLayer::get()) {
                 bool finished = pl->m_hasCompletedLevel || pl->m_levelEndAnimationStarted;
-                bool playing = !pl->m_isPaused && !finished && !counter::isCounting();
+                bool playing = !pl->m_isPaused && !finished && !counter::isCounting() && !bot::searching();
                 hide = hide || playing;
             }
             if (hide && m_down) letGo();

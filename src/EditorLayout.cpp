@@ -16,7 +16,9 @@
 #include "Common.hpp"
 #include <Geode/modify/EditorPauseLayer.hpp>
 #include <algorithm>
+#include <cmath>
 #include <set>
+#include <vector>
 
 using namespace geode::prelude;
 
@@ -126,19 +128,95 @@ int apply(LevelEditorLayer* ed) {
 
 } // namespace kt::editorlayout
 
-// the button in the editor's pause menu
+// The button in the editor's pause menu. It never sits on another button: before, it was simply put at the
+// bottom middle, where GD's own buttons and other mods' buttons already are. Now it looks at where everything of
+// the pause menu is (buttons, switches, texts, small pictures) and takes the first free spot - from the bottom
+// row up, from the middle outwards. Other mods add their buttons right after, so it looks again one frame later.
 class $modify(KtEditorPause, EditorPauseLayer) {
     void customSetup() {
         EditorPauseLayer::customSetup();
-        auto win = CCDirector::get()->getWinSize();
         auto spr = ButtonSprite::create("Make Layout", "goldFont.fnt", "GJ_button_04.png", 0.8f);
-        spr->setScale(0.7f);
+        spr->setScale(0.6f);
         auto btn = CCMenuItemSpriteExtra::create(spr, this, menu_selector(KtEditorPause::onKtMakeLayout));
+        btn->setID("kt-layout-button");
         auto menu = CCMenu::create();
         menu->setID("kt-layout-menu");
         menu->addChild(btn);
-        menu->setPosition({win.width / 2.f, 24.f});
+        btn->setPosition({0.f, 0.f});
         this->addChild(menu, 20);
+        ktPlaceLayoutButton(0.f);
+        this->scheduleOnce(schedule_selector(KtEditorPause::ktPlaceLayoutButton), 0.f);
+    }
+
+    // a node's box in this layer's space (whatever it is inside of, scaled or moved)
+    CCRect ktBoxOf(CCNode* n) {
+        auto sz = n->getContentSize();
+        float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+        for (auto const& p : {CCPoint(0.f, 0.f), CCPoint(sz.width, 0.f), CCPoint(0.f, sz.height),
+                              CCPoint(sz.width, sz.height)}) {
+            auto q = this->convertToNodeSpace(n->convertToWorldSpace(p));
+            x0 = std::min(x0, q.x);
+            y0 = std::min(y0, q.y);
+            x1 = std::max(x1, q.x);
+            y1 = std::max(y1, q.y);
+        }
+        return CCRect(x0, y0, x1 - x0, y1 - y0);
+    }
+
+    // everything visible that must stay free: buttons / switches (menu items), texts and small pictures.
+    // Menus, layers and sliders are only looked into (a layer's size is the whole screen); big pictures too.
+    void ktCollect(CCNode* n, CCNode* skip, std::vector<CCRect>& out, float screenArea) {
+        auto kids = n->getChildren();
+        if (!kids) return;
+        for (auto c : CCArrayExt<CCNode*>(kids)) {
+            if (!c || c == skip || !c->isVisible()) continue;
+            if (typeinfo_cast<CCScale9Sprite*>(c)) continue;      // panel backgrounds
+            bool item = typeinfo_cast<CCMenuItem*>(c) != nullptr;
+            bool text = typeinfo_cast<CCLabelBMFont*>(c) != nullptr || typeinfo_cast<CCLabelTTF*>(c) != nullptr;
+            bool sprite = !item && !text && typeinfo_cast<CCSprite*>(c) != nullptr;
+            if (item || text || sprite) {
+                auto r = ktBoxOf(c);
+                bool big = r.size.width * r.size.height > screenArea * 0.25f;
+                if (!(sprite && big) && r.size.width > 0.5f && r.size.height > 0.5f) out.push_back(r);
+                if (item || text) continue;           // their parts are inside their box
+            }
+            ktCollect(c, skip, out, screenArea);
+        }
+    }
+
+    void ktPlaceLayoutButton(float) {
+        auto menu = this->getChildByID("kt-layout-menu");
+        if (!menu) return;
+        auto btn = menu->getChildByID("kt-layout-button");
+        if (!btn) return;
+        auto win = CCDirector::get()->getWinSize();
+        std::vector<CCRect> taken;
+        ktCollect(this, menu, taken, win.width * win.height);
+        float bw = btn->getContentSize().width * btn->getScale() + 6.f;      // a little room around it
+        float bh = btn->getContentSize().height * btn->getScale() + 6.f;
+        auto freeAt = [&](float x, float y) {
+            CCRect r(x - bw / 2.f, y - bh / 2.f, bw, bh);
+            if (r.getMinX() < 2.f || r.getMinY() < 2.f || r.getMaxX() > win.width - 2.f || r.getMaxY() > win.height - 2.f)
+                return false;
+            for (auto const& t : taken) {
+                if (r.intersectsRect(t)) return false;
+            }
+            return true;
+        };
+        CCPoint best(win.width / 2.f, bh / 2.f + 4.f);       // nothing free anywhere: bottom middle as before
+        bool found = false;
+        for (float y = bh / 2.f + 2.f; y < win.height - bh / 2.f && !found; y += 6.f) {
+            for (int k = 0;; ++k) {
+                float dx = static_cast<float>((k + 1) / 2) * 8.f * ((k % 2) ? 1.f : -1.f);
+                if (std::fabs(dx) > win.width / 2.f) break;
+                if (freeAt(win.width / 2.f + dx, y)) {
+                    best = CCPoint(win.width / 2.f + dx, y);
+                    found = true;
+                    break;
+                }
+            }
+        }
+        menu->setPosition(best);
     }
 
     void onKtMakeLayout(CCObject*) {

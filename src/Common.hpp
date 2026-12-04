@@ -65,6 +65,8 @@ namespace hitbox {
 namespace path {
     void update(PlayLayer*);   // pathfinder: simulates a dummy player forward
     bool simulating();         // true while the dummy is being stepped
+    bool isDummy(PlayerObject* p);   // p is the preview dummy (not one of your players)
+    PlayerObject* dummy();     // the preview dummy (null if there is none)
     void onSimDeath(GameObject* obj);
     void reset();
     void forget();             // the level is already gone: drop the dummy without touching it
@@ -271,6 +273,39 @@ namespace counter {
     void openSoundsFolder();     // your own window sounds: 1.wav .. 9.wav (.ogg / .mp3 work too)
     void playCue(int window, float exact = -1.f);   // the sound of the window's band (see Cfg::bands)
     void previewSound(int n);    // plays sound n (1..9) once - the sound button of the band list
+
+    // Pathfinder v2 (Bot.cpp) works in the same ticks as recording / playback
+    void learn(GJBaseGameLayer* l);   // once per physics step: keeps tickOf() right (also while the bot searches)
+    // one tick of a found way: where player 1 / player 2 were at the start of the tick
+    struct BotTick {
+        float x[2] = {0.f, 0.f}, y[2] = {0.f, 0.f}, rot[2] = {0.f, 0.f};
+        double yv[2] = {0.0, 0.0};
+        bool ok[2] = {false, false};
+    };
+    // Saves a way found by Pathfinder v2 as a new replay "<level> bot" (its inputs and its path, one entry per
+    // tick), selects it and switches Playback on: the level restarts and the replay bot plays it.
+    std::string adoptBotReplay(std::vector<Input> const& inputs, std::vector<BotTick> const& track, int tps);
+}
+
+// Pathfinder v2: a bot that plays the level by itself until it finds a way to the end (Bot.cpp). It presses as
+// early and lets go as late as it can, at your TPS, using practice checkpoints so a try never restarts the level.
+// The way it finds becomes a replay that the replay bot (Playback) plays.
+namespace bot {
+    std::string start();         // "Find Path" (returns what happens, or why it cannot start)
+    std::string stop();          // "Stop": the search ends, the level restarts
+    bool searching();            // the search runs (the mod plays the level, many tries per frame)
+    bool busy();                 // a try just ended / the next one must be loaded (no game step now)
+    bool injecting();            // the bot is pressing right now (not you)
+    bool holdAttempts();         // its tries and its restart are not your attempts
+    bool restartPending();       // the level restarts on the next frame (after Stop)
+    void beforeStep(GJBaseGameLayer*);           // once per physics step while searching
+    void onReset(PlayLayer*);                    // after every level reset / checkpoint load
+    bool onDeath(PlayLayer*, GameObject*);       // true = the death is the bot's (swallowed)
+    bool onEnd();                                // end of the level reached: true = swallowed (the try won)
+    void update(PlayLayer*);                     // next try / found / restart after Stop
+    void draw(PlayLayer*);                       // the way being tried, as a line in the level
+    void onLevelExit();                          // the level is left / destroyed: everything is let go
+    std::string statusText();
 }
 
 namespace view {

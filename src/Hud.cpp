@@ -132,6 +132,7 @@ void update(PlayLayer* pl) {
         text += buf;
     }
     if (counter::isRecording()) text += counter::statusText() + "\n";   // counting has its own big text
+    if (bot::searching()) text += bot::statusText() + "\n";            // Pathfinder v2: how far it got
     if (safe::tainted()) text += "Safe mode: this attempt is not saved\n";
     if (text == g_infoText) return;
     g_infoText = text;

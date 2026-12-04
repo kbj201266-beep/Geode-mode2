@@ -556,6 +556,7 @@ namespace {
         // labels whose text changes (refreshed by tick): never wider than maxW
         struct Fit { CCLabelBMFont* l = nullptr; float scale = 0.3f; float maxW = 100.f; };
         Fit m_status, m_summary, m_cardName, m_cardSub, m_replayName;
+        Fit m_botStatus;                          // Pathfinder v2's status line
         CCMenuItemToggler* m_radios[3] = {nullptr, nullptr, nullptr};
         CCMenuItemSpriteExtra* m_dec[3] = {nullptr, nullptr, nullptr};   // decimals buttons (counter settings)
         int m_tab = Counter;
@@ -859,7 +860,7 @@ namespace {
             m_bools.clear();
             m_sliders.clear();
             m_inputs.clear();
-            m_status = m_summary = m_cardName = m_cardSub = m_replayName = Fit{};
+            m_status = m_summary = m_cardName = m_cardSub = m_replayName = m_botStatus = Fit{};
             for (auto& r : m_radios) r = nullptr;
             for (auto& d : m_dec) d = nullptr;
             m_thumb = nullptr;
@@ -936,9 +937,21 @@ namespace {
         }
 
         void buildPath(Cfg& c) {
+            addSection("Pathfinder");
             addToggle("Pathfinder", c.pathfinder);                // experimental
             addSlider("Length", nullptr, &c.pathLen, 10.f, 300.f, "%.0f");
             addHint("green = hold    red = release");
+            // Pathfinder v2 (Bot.cpp): plays the level by itself until it finds a way to the end
+            addSection("Pathfinder v2 - bot");
+            addHint("Plays the level by itself until it reaches the end");
+            addHint("Holds as early and lets go as late as it can");
+            addHint("Uses your TPS - another TPS finds another way");
+            addButtons({{"Find Path", menu_selector(ToolkitMenu::onBotStart), "GJ_button_01.png"},
+                        {"Stop", menu_selector(ToolkitMenu::onBotStop), "GJ_button_06.png"}});
+            float st = rowCenter(18.f);
+            m_botStatus = {label("", "bigFont.fnt", 0.28f, kAccent, {4.f, st}, {0.f, 0.5f}, m_cw - 8.f, m_inner), 0.28f,
+                           m_cw - 8.f};
+            addHint("Found: saved as replay \"<level> bot\" and played by the bot");
         }
 
         void buildDisplay(Cfg& c) {
@@ -1227,10 +1240,11 @@ namespace {
             if (m_cardName.l) setFit(m_cardName, counter::currentName());
             if (m_cardSub.l) setFit(m_cardSub, counter::macroInfo());
             if (m_replayName.l) setFit(m_replayName, counter::currentName());
+            if (m_botStatus.l) setFit(m_botStatus, bot::statusText());
             for (int i = 0; i < 3; ++i) {
                 if (m_radios[i]) m_radios[i]->toggle(static_cast<int>(counter::mode()) == i);
             }
-            if (m_status.l || m_summary.l) clipScroll();     // their size changes with the text
+            if (m_status.l || m_summary.l || m_botStatus.l) clipScroll();     // their size changes with the text
         }
 
         // ---------- actions ----------
@@ -1246,13 +1260,29 @@ namespace {
         // Record from the counter tab: the level restarts when you resume and your run is recorded
         void onRecord(CCObject*) {
             if (!PlayLayer::get()) { note("Open this inside a level"); return; }
+            if (bot::searching()) { note("Stop Pathfinder v2 first"); return; }
             counter::setMode(counter::Mode::Record);
             note("Resume - the level restarts and your run is recorded");
             tick(0.f);
         }
 
         void onMode(CCObject* s) {
+            if (bot::searching()) {
+                note("Stop Pathfinder v2 first");
+                tick(0.f);                   // the switch shows the mode that is really on
+                return;
+            }
             counter::setMode(static_cast<counter::Mode>(static_cast<CCNode*>(s)->getTag()));
+            tick(0.f);
+        }
+
+        // Pathfinder v2: Find Path starts the search (it runs once you resume), Stop ends it
+        void onBotStart(CCObject*) {
+            note(bot::start());
+            tick(0.f);
+        }
+        void onBotStop(CCObject*) {
+            note(bot::stop());
             tick(0.f);
         }
         void onPrev(CCObject*) { counter::selectReplay(-1); tick(0.f); }
@@ -1274,6 +1304,7 @@ namespace {
         void onFolder(CCObject*) { counter::openReplaysFolder(); }
         void onCount(CCObject*) {
             if (!PlayLayer::get()) { note("Open this inside a level"); return; }
+            if (bot::searching()) { note("Stop Pathfinder v2 first"); return; }
             note(counter::startCounting());     // says exactly what happens (or why it cannot count)
             tick(0.f);
         }

@@ -4,7 +4,16 @@
 // The dummy is an exact copy of the real player (every physics field, see PlayerState.hpp) and uses the game's
 // own collision, so it reacts to blocks, slopes, pads, orbs, speed / gravity / size portals like the real player
 // would - the line goes on through them (an orb is used by the hold line, the released line flies through it).
-// Nothing of that reaches the real level (v1.10.12 - v1.10.14):
+// Nothing of that reaches the real level or YOU (v1.10.12 - v1.10.15):
+//   - v1.10.15: the game applies some of what the dummy touches to the level's real players: a speed portal
+//     sets BOTH players' speed (so you sped up / slowed down while the dummy was still ahead of you), gravity /
+//     size / reverse go through the players too, and orbs / pads / portals are written into the level's
+//     "activated objects" list and fire the level's event triggers (orb / pad / portal events). Now:
+//       * while the dummy runs, only the dummy can change: a speed / gravity / size / reverse change for a real
+//         player is blocked (a speed change goes to the dummy instead, so its line follows the speed portal)
+//       * your players' whole physics state is saved before and put back after, whatever the game did
+//       * the level's activated-objects list, event counts, speed state and collision-block memory are saved
+//         and put back; event triggers do not fire for the dummy at all (Hooks.cpp)
 //   - the dummy's own trails and particles live in a layer that is never visible (g_hideLayer)
 //   - while the dummy runs, every effect of the things it uses is switched off in Hooks.cpp: the orb's circle,
 //     the pad's bump effect, portal circles and shine, dash effects, camera shake, the jump counter. Before
@@ -61,6 +70,27 @@ namespace {
     std::vector<Saved> g_saved;
     // portals that change the whole level, inside the preview range: the line ends where the dummy reaches one
     std::vector<GameObject*> g_enders;
+
+    // your players as they were before the preview (put back after it, see restorePlayer)
+    PState g_keep1, g_keep2;
+    // like loadPlayer, but never touches "dead" (player 2 may be dead in dual while player 1 lives)
+    void restorePlayer(PlayerObject* p, PState const& st) {
+        if (!p || !st.valid) return;
+#define X(f) p->f = st.f;
+        KT_PLAYER_FIELDS(X)
+#undef X
+        p->setPosition(st.pos);
+        p->setRotation(st.rot);
+    }
+    // The game gives a speed portal's speed to the level's real players (both of them), not to the dummy that
+    // touched it. The dummy takes that speed (its line follows the portal), you keep yours.
+    void takeSpeed(PlayerObject* real, PState const& keep) {
+        if (!real || !keep.valid || !g_fake) return;
+        if (real->m_playerSpeed != keep.m_playerSpeed) {
+            g_fake->m_playerSpeed = real->m_playerSpeed;
+            real->m_playerSpeed = keep.m_playerSpeed;
+        }
+    }
 
     bool isBlock(GameObjectType t) {
         switch (t) {
@@ -197,6 +227,8 @@ namespace {
         for (int i = 0; i < steps && !g_simDead; ++i) {
             g_fake->update(kTick);
             pl->checkCollisions(g_fake, kTick, false);
+            takeSpeed(pl->m_player1, g_keep1);
+            takeSpeed(pl->m_player2, g_keep2);
             auto p = g_fake->getPosition();
             pts.push_back(p);
             if (hitsEnder()) break;
@@ -216,6 +248,8 @@ namespace {
 }
 
 bool simulating() { return g_sim; }
+bool isDummy(PlayerObject* p) { return p && p == g_fake; }
+PlayerObject* dummy() { return g_fake; }
 
 // Only real obstacles end the preview.
 void onSimDeath(GameObject* obj) {
@@ -255,7 +289,8 @@ void forget() {
 
 void update(PlayLayer* pl) {
     auto& c = Cfg::get();
-    bool on = c.pathfinder && pl->m_player1 && !pl->m_player1->m_isDead && !pl->m_isPaused && !counter::isCounting();
+    bool on = c.pathfinder && pl->m_player1 && !pl->m_player1->m_isDead && !pl->m_isPaused && !counter::isCounting() &&
+              !bot::searching();
     if (!on) {
         if (g_node && g_node->isVisible()) g_node->setVisible(false);
         return;
@@ -288,15 +323,34 @@ void update(PlayLayer* pl) {
     float x0, x1, y0, y1;
     viewRect(pl, x0, x1, y0, y1);
     float px = pl->m_player1->getPositionX();
-    // what the level remembers about the last portal is restored too
-    auto lastPortal1 = pl->m_gameState.m_lastActivatedPortal1;
-    auto lastPortal2 = pl->m_gameState.m_lastActivatedPortal2;
+    // Everything the dummy could change outside of itself is saved and put back afterwards: your players, the
+    // level's last portals, its list of used orbs / pads / portals, its event counts, its speed state and which
+    // collision blocks the players touch.
+    auto& gs = pl->m_gameState;
+    auto lastPortal1 = gs.m_lastActivatedPortal1;
+    auto lastPortal2 = gs.m_lastActivatedPortal2;
+    auto activated = gs.m_activatedObjectIDs;
+    auto eventCounts = gs.m_gameEventCounts;
+    auto timeMod = gs.m_timeModRelated;
+    auto timeMod2 = gs.m_timeModRelated2;
+    auto col1 = pl->m_player1CollisionBlock;
+    auto col2 = pl->m_player2CollisionBlock;
+    savePlayer(pl->m_player1, g_keep1);
+    savePlayer(pl->m_player2, g_keep2);
     protect(std::min(px, x0) - 150.f, std::min(px + steps * kTick * 12.f, x1 + 40.f) + 150.f);
     run(pl, pl->m_player1, true, steps, x0, x1, y0, y1, g_hold);
     run(pl, pl->m_player1, false, steps, x0, x1, y0, y1, g_free);
     unprotect();
-    pl->m_gameState.m_lastActivatedPortal1 = lastPortal1;
-    pl->m_gameState.m_lastActivatedPortal2 = lastPortal2;
+    gs.m_lastActivatedPortal1 = lastPortal1;
+    gs.m_lastActivatedPortal2 = lastPortal2;
+    gs.m_activatedObjectIDs = std::move(activated);
+    gs.m_gameEventCounts = std::move(eventCounts);
+    gs.m_timeModRelated = timeMod;
+    gs.m_timeModRelated2 = timeMod2;
+    pl->m_player1CollisionBlock = col1;
+    pl->m_player2CollisionBlock = col2;
+    restorePlayer(pl->m_player1, g_keep1);
+    restorePlayer(pl->m_player2, g_keep2);
     draw();
 }
 

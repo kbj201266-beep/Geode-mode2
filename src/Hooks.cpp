@@ -44,7 +44,7 @@ namespace {
     };
     AttemptSave g_att;
     void trackAttempts(PlayLayer* pl, bool force = false) {
-        bool counting = kt::counter::isCounting();
+        bool counting = kt::counter::isCounting() || kt::bot::searching();     // (Pathfinder v2's tries too)
         auto gsm = GameStatsManager::sharedState();
         if (counting && !g_att.on) {
             g_att.on = true;
@@ -52,7 +52,8 @@ namespace {
             g_att.stat = gsm ? gsm->getStat("2") : 0;
             g_att.level.reset();
             if (pl->m_level) g_att.level = pl->m_level->m_attempts;
-        } else if (!counting && g_att.on && (force || !kt::counter::restartPending())) {
+        } else if (!counting && g_att.on &&
+                   (force || (!kt::counter::restartPending() && !kt::bot::restartPending()))) {
             // (waits for the restart that ends the count, so that one is undone too)
             g_att.on = false;
             if (pl->m_attempts != g_att.play) {
@@ -124,6 +125,7 @@ namespace {
     // everything that holds pointers into a level lets go of them while that level still exists
     void leaveLevel() {
         kt::speed::levelStarted(false);
+        kt::bot::onLevelExit();   // Pathfinder v2 lets go of its checkpoints while the level is still alive
         kt::counter::onLevelExit();
         kt::path::reset();        // releases the pathfinder dummy while its level is still alive
         kt::hitbox::enter();
@@ -152,6 +154,7 @@ namespace {
         ~LevelGuard() override {
             if (!m_owner || g_ready != m_owner) return;
             kt::speed::levelStarted(false);
+            kt::bot::onLevelExit();
             kt::counter::onLevelExit();
             kt::path::forget();       // never touch the dummy: its level is being destroyed right now
             kt::hitbox::enter();
@@ -184,6 +187,7 @@ class $modify(KtPlayLayer, PlayLayer) {
     void setupHasCompleted() {
         PlayLayer::setupHasCompleted();
         kt::speed::levelStarted(false);    // speedhack only once the level has started (see startGame)
+        kt::bot::onLevelExit();            // nothing of Pathfinder v2 from another level
         kt::hitbox::enter();
         kt::path::reset();
         kt::view::reset();
@@ -240,6 +244,9 @@ class $modify(KtPlayLayer, PlayLayer) {
             cheatWarning(this);
         }
         kt::layout::refresh(this);          // layout mode switched in the menu: applied right away
+        // Pathfinder v2: while it searches, the burst in update() drives it; otherwise only its restart after Stop
+        if (!kt::bot::searching()) kt::bot::update(this);
+        kt::bot::draw(this);
         // pathfinder first: it borrows level objects for its preview and puts them back, so the hitboxes /
         // hitborders are drawn from the restored level
         kt::path::update(this);
@@ -261,6 +268,8 @@ class $modify(KtPlayLayer, PlayLayer) {
             kt::path::onSimDeath(obj);
             return;
         }
+        if (kt::bot::onDeath(this, obj)) return;     // Pathfinder v2: one of its tries ended
+
         // counting that is not really running must never act like noclip
         if (kt::counter::isCounting() && g_ready != this)
             kt::counter::abortCounting("Stopped - the level was not ready for counting, try again");
@@ -305,6 +314,7 @@ class $modify(KtPlayLayer, PlayLayer) {
         kt::autoclick::reset();
         kt::counter::onReset(this);
         kt::counter::onLoadCheckpoint(this, nullptr);
+        kt::bot::onReset(this);                         // Pathfinder v2: its next try starts here
         kt::practice::sync(this);
         kt::layout::apply(this);
         kt::safe::onAttemptStart(this, false);          // a new attempt starts clean (if no tool is on)
@@ -325,34 +335,38 @@ class $modify(KtPlayLayer, PlayLayer) {
 
     // Counting, the restart after it and the bot never add attempts: your attempt count stays as it was.
     void updateAttempts() {
-        if (kt::counter::holdAttempts()) return;
+        if (kt::counter::holdAttempts() || kt::bot::holdAttempts()) return;
         PlayLayer::updateAttempts();
     }
 
     // Reaching the end while counting only means "survived": no end animation, no complete text / effect and
     // no end screen. Before, every trial that reached the end queued its own clear screen.
+    // Pathfinder v2: a try that reaches the end has found the way (nothing of the end is shown either).
     void playEndAnimationToPos(CCPoint pos) {
+        if (kt::bot::onEnd()) return;
         if (kt::counter::onEndAnimation()) return;
         PlayLayer::playEndAnimationToPos(pos);
     }
     void playPlatformerEndAnimationToPos(CCPoint pos, bool instant) {
+        if (kt::bot::onEnd()) return;
         if (kt::counter::onEndAnimation()) return;
         PlayLayer::playPlatformerEndAnimationToPos(pos, instant);
     }
     void showCompleteText() {
-        if (kt::counter::isCounting()) return;
+        if (kt::counter::isCounting() || kt::bot::searching()) return;
         PlayLayer::showCompleteText();
     }
     void showCompleteEffect() {
-        if (kt::counter::isCounting()) return;
+        if (kt::counter::isCounting() || kt::bot::searching()) return;
         PlayLayer::showCompleteEffect();
     }
     void showEndLayer() {
-        if (kt::counter::isCounting()) return;
+        if (kt::counter::isCounting() || kt::bot::searching()) return;
         PlayLayer::showEndLayer();
     }
 
     void levelComplete() {
+        if (kt::bot::onEnd()) return;
         if (kt::counter::onComplete(this)) return;
         // Safe mode: an attempt that used any tool is marked as a test run, so nothing is saved or submitted
         kt::safe::check(this);
@@ -419,8 +433,14 @@ class $modify(KtBaseLayer, GJBaseGameLayer) {
             if (c.showTps) kt::speed::onStep();     // only measured when it is shown
             if (c.noclip) kt::noclip::onStep();
         }
-        kt::counter::beforeStep(this);
-        if (!isHalfTick) kt::autoclick::onStep(this);    // inside the step: recorded like a real click
+        if (kt::bot::searching() && ktIsLevel()) {
+            // Pathfinder v2 plays: only it presses (no recording, no replay bot, no autoclicker)
+            kt::counter::learn(this);
+            kt::bot::beforeStep(this);
+        } else {
+            kt::counter::beforeStep(this);
+            if (!isHalfTick) kt::autoclick::onStep(this);    // inside the step: recorded like a real click
+        }
         GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
         kt::counter::afterStep();
         // hitbox trail / center line: one point per physics tick (so it follows the TPS), and in the editor's
@@ -438,16 +458,25 @@ class $modify(KtBaseLayer, GJBaseGameLayer) {
     void handleButton(bool down, int button, bool isPlayer1) {
         // CPS (top right): only YOUR clicks - not the bot, the autoclicker or the counter's test runs. Counted
         // before the counter may swallow the click, so it also shows while the bot plays.
-        bool mine = !kt::counter::injecting() && !kt::autoclick::injecting();
+        bool mine = !kt::counter::injecting() && !kt::autoclick::injecting() && !kt::bot::injecting();
         // the toolkit menu is open: your presses go to the menu, never to the level / editor behind it
         // (releases still go through, so a button held while opening the menu is never stuck)
         if (down && mine && kt::ui::isOpen()) return;
+        // Pathfinder v2 plays the level: your clicks would change its tries
+        if (mine && kt::bot::searching() && ktIsLevel()) return;
         if (button == 1 && ktIsLevel() && mine) kt::hud::onUserButton(down, isPlayer1);
         if (!kt::counter::filterInput(down, button, isPlayer1)) return;
         kt::counter::onInput(this, down, button, isPlayer1);
         GJBaseGameLayer::handleButton(down, button, isPlayer1);
         // trail: the tick of a press green, of a release cyan; hitborders: a dot on the yellow line
         if (button == 1 && !g_fastForward && (ktIsLevel() || ktIsEditor())) kt::hitbox::onClick(this, down, isPlayer1);
+    }
+
+    // pathfinder preview: what the dummy does (using an orb / pad / portal, jumping, landing...) fires no event
+    // trigger of the level - before, the level reacted as if YOU had used the orb ahead
+    void gameEventTriggered(GJGameEvent event, int material, int playerID) {
+        if (kt::path::simulating()) return;
+        GJBaseGameLayer::gameEventTriggered(event, material, playerID);
     }
 
     // pathfinder preview: a pad / orb / portal the dummy uses never shakes the camera
@@ -572,6 +601,49 @@ class $modify(KtBaseLayer, GJBaseGameLayer) {
         kt::hud::update(pl);
     }
 
+    // Pathfinder v2: like the counting burst - as many game ticks per drawn frame as fit into the budget, with
+    // the next try loaded right inside the burst. The ticks are the ones of your TPS (Physical TPS), so the bot
+    // finds the way for exactly the physics you play with.
+    void botBurst(PlayLayer* pl) {
+        auto& c = Cfg::get();
+        bool bypass = c.tpsBypass && c.tps >= 241.f;
+        double tps = bypass ? userTps() : 240.0;
+        auto t0 = std::chrono::steady_clock::now();
+        int stepsBefore = g_steps;
+        {
+            FastForward ff;
+            for (int i = 0; i < 20000; ++i) {
+                if (std::chrono::steady_clock::now() - t0 > kBurstBudget) break;
+                kt::bot::update(pl);                       // finish the try / load the next one
+                if (!kt::bot::searching()) break;
+                if (PlayLayer::get() != pl) break;
+                if (kt::bot::busy()) continue;
+                if (bypass) tpsTick(tps);                  // one real tick of your TPS
+                else GJBaseGameLayer::update(1.f / 60.f);  // 240 TPS: 4 ticks
+                if (PlayLayer::get() != pl) break;
+            }
+        }
+        // the game must actually step while it searches; if another mod stops it, say so instead of hanging
+        if (kt::bot::searching()) {
+            if (g_steps == stepsBefore) {
+                if (++g_idleBursts > 120) {
+                    g_idleBursts = 0;
+                    (void)kt::bot::stop();
+                    Notification::create("Pathfinder v2 stopped - the game ran no physics steps (another mod's bot / "
+                                         "frame stepper on?)", NotificationIcon::Warning, 4.f)->show();
+                }
+            } else {
+                g_idleBursts = 0;
+            }
+        }
+        if (PlayLayer::get() != pl) return;
+        trackAttempts(pl);                 // its tries are not your attempts
+        kt::safe::check(pl);
+        kt::hitbox::update(pl);
+        kt::bot::draw(pl);
+        kt::hud::update(pl);
+    }
+
     // Physical TPS: the game's own update() runs once per tick of your TPS, each time exactly ONE physics step of
     // 1 / TPS seconds (getModifiedDelta above). Inside a time warp the ticks get shorter like in the normal game.
     void update(float dt) {
@@ -588,6 +660,13 @@ class $modify(KtBaseLayer, GJBaseGameLayer) {
             }
             // counting without a ready level would only block clicks and deaths: stop it
             kt::counter::abortCounting("Stopped - the level was not ready for counting, try again");
+        }
+        if (mine && kt::bot::searching() && !g_fastForward) {
+            if (g_ready == pl) {
+                botBurst(pl);
+                return;
+            }
+            (void)kt::bot::stop();
         }
         if (!c.tpsBypass || c.tps < 241.f || !mine) {
             g_tpsAcc = 0.0;
@@ -704,6 +783,39 @@ class $modify(KtPlayer, PlayerObject) {
         g_cbfRotDt = b;
         g_cbfRot[0] = split1;
         g_cbfRot[1] = split2;
+    }
+
+    // Pathfinder preview: the game applies a speed portal to BOTH of your players (GJBaseGameLayer::updateTimeMod,
+    // inlined on Windows, calls this for player 1 and 2) - while the dummy runs, that speed goes to the dummy and
+    // you keep yours. Before, you sped up / slowed down before you even reached the speed portal ahead.
+    void updateTimeMod(float speed, bool noEffects) {
+        if (kt::path::simulating()) {
+            if (!kt::path::isDummy(this)) {
+                if (auto d = kt::path::dummy()) d->updateTimeMod(speed, true);
+                return;
+            }
+            noEffects = true;
+        }
+        PlayerObject::updateTimeMod(speed, noEffects);
+    }
+    // gravity / size / direction of a portal or pad the dummy uses: only the dummy changes (never you)
+    void flipGravity(bool flip, bool noEffects) {
+        if (kt::path::simulating()) {
+            if (!kt::path::isDummy(this)) return;
+            noEffects = true;
+        }
+        PlayerObject::flipGravity(flip, noEffects);
+    }
+    void togglePlayerScale(bool enable, bool noEffects) {
+        if (kt::path::simulating()) {
+            if (!kt::path::isDummy(this)) return;
+            noEffects = true;
+        }
+        PlayerObject::togglePlayerScale(enable, noEffects);
+    }
+    void doReversePlayer(bool reverse) {
+        if (kt::path::simulating() && !kt::path::isDummy(this)) return;
+        PlayerObject::doReversePlayer(reverse);
     }
 
     // Pathfinder: the preview dummy uses orbs, pads and portals (so its line follows them), but none of their
@@ -921,8 +1033,8 @@ class $modify(KtKeyboard, CCKeyboardDispatcher) {
         if (!scene || typeinfo_cast<CCTransitionScene*>(scene)) return false;    // scene still changing
         if (auto pl = PlayLayer::get()) {
             bool finished = pl->m_hasCompletedLevel || pl->m_levelEndAnimationStarted;
-            // playing (counting is not playing: T opens the menu so you can press Stop)
-            if (!pl->m_isPaused && !finished && !kt::counter::isCounting()) return false;
+            // playing (counting / Pathfinder v2 is not playing: T opens the menu so you can press Stop)
+            if (!pl->m_isPaused && !finished && !kt::counter::isCounting() && !kt::bot::searching()) return false;
         }
         if (auto el = LevelEditorLayer::get(); el && el->m_playbackMode == PlaybackMode::Playing) return false;
         return true;

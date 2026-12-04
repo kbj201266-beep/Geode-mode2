@@ -17,6 +17,10 @@ jobs:
           - name: Android64
             os: ubuntu-latest
             target: Android64
+          # 32-bit Android (armeabi-v7a): GD installed as the 32-bit version can not load the 64-bit build
+          - name: Android32
+            os: ubuntu-latest
+            target: Android32
 
     name: ${{ matrix.config.name }}
     runs-on: ${{ matrix.config.os }}

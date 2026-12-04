@@ -37,13 +37,16 @@ namespace {
     }
     // the window in frames (counted at the "Frames counted at" TPS) with the decimals set in Counter Settings;
     // whole frames stay a plain number
+    // Always with the decimals set (3 -> "11.000", like NaN's counter). A window counted in whole frames only (CBF
+    // Count off, or no decimals measured) gets a "~" behind it, like NaN's "11.000~": it is not measured between
+    // frames.
     std::string windowText(int w, float exact, bool isFree = false) {
         auto& c = Cfg::get();
         if (isFree) return "25+";                        // free input (Count every click)
         if (exact > 0.001f) return Cfg::num(c.toFrames(exact), c.decFrames);
-        float f = c.toFrames(static_cast<float>(w));
-        if (std::fabs(f - std::round(f)) < 0.001f) return std::to_string(static_cast<int>(std::lround(f)));
-        return Cfg::num(f, c.decFrames);
+        std::string s = Cfg::num(c.toFrames(static_cast<float>(w)), c.decFrames);
+        if (c.decFrames > 0) s += "~";
+        return s;
     }
     // the multi-press label of a press ("2x" ...), "" = none
     std::string multiText(counter::Cue const& c) {
@@ -245,7 +248,10 @@ namespace {
         std::string text;
         auto m = multiText(c);
         if (!m.empty()) text += m + "\n";
-        text += (c.release ? "release " : "") + windowText(c.window, c.exact, c.isFree) + "f\n";
+        std::string num = windowText(c.window, c.exact, c.isFree);
+        bool approx = !num.empty() && num.back() == '~';           // "11.000~" -> "11.000f~"
+        if (approx) num.pop_back();
+        text += (c.release ? "release " : "") + num + "f" + (approx ? "~" : "") + "\n";
         if (c.isFree) {
             // 25+ frames: a free input, any refresh rate hits it
             text += "free input";

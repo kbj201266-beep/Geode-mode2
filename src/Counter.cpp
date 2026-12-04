@@ -80,6 +80,7 @@ namespace {
     // 12 halvings: each edge to 1/4096 frame, so the window (two edges) is right to about 0.0003 frame and a 3rd
     // decimal shown is real (before: 10 halvings, 1/1024 frame - the 3rd decimal could be off by 1)
     constexpr int kRefineSteps = 12;
+    constexpr float kEdgeEps = 1.f / 4096.f;   // "just past the edge" / "just before the next frame"
     constexpr int kConverge = 4;         // a shifted run that matches the unshifted one this many ticks: survived
 
     constexpr int kSurvive = 120;        // the first (unchanged) run plays this many ticks past the last input
@@ -201,6 +202,7 @@ namespace {
         // decimal windows: the running trial puts its moved input(s) between two frames (see kRefineSteps)
         bool refining = false;
         float refLo = 0.f, refHi = 1.f, refMid = 0.5f;   // binary search, in frames past the whole-frame edge
+        int refPhase = 2;                    // 0 far end, 1 near end, 2 binary search (see refineResult)
         int refIter = 0;
         struct Split { int tick; float tau; bool down; bool p1; };   // input at time tick + tau
         std::vector<Split> splits;
@@ -773,8 +775,9 @@ namespace {
 
     // Ends a recording and ALWAYS saves it - when the level is completed, but also when you quit the level,
     // switch the mode, press Count Macro, or never finished (practice runs usually never reach 100%).
-    // Not completed: the attempt that got furthest is saved. Record mode stays on: the next restart from the
-    // start records again, into a new replay (Level (1), Level (2) ...).
+    // Not completed: the attempt that got furthest is saved. ONE recording per Record press: after it is saved
+    // Record mode switches off. (Before, Record stayed on and the level's restart began a new recording at once;
+    // pressing Count then saved that new, unfinished recording as "Level (1)" and counted it instead of yours.)
     bool g_forceArm = false;     // the restart done by Record mode itself starts the recording, whatever frame
     void finishRecording(bool completed = false) {
         if (!s.recording) { s.armed = false; return; }
@@ -799,6 +802,7 @@ namespace {
         selectLevelReplay();
         autosave();
         syncTrial();
+        if (s.mode == Mode::Record) s.mode = Mode::Disabled;     // one recording per Record press
         ++s.version;
         s.msg = "Recorded " + std::to_string(s.clicks.size()) + " clicks - saved as \"" +
                 (hasSelection() ? s.names[s.sel] : std::string("?")) + "\"";
@@ -1007,7 +1011,8 @@ namespace {
         s.dir = refSide;
         s.refLo = 0.f;
         s.refHi = 1.f;
-        s.refMid = 0.5f;
+        s.refPhase = 0;                    // first the far end of the frame (see refineResult)
+        s.refMid = 1.f - kEdgeEps;
         s.refIter = 0;
         s.sideDied = false;
         return true;
@@ -1035,8 +1040,35 @@ namespace {
         }
     }
 
-    // one decimal trial finished (or was impossible = counts as died): narrow the search, or store the edge
+    // the edge of this side is found: frac (part of a frame past the whole-frame edge), stored in ticks
+    void finishEdge(float frac) {
+        fracOf(s.results[s.k], s.dir) = frac * static_cast<float>(s.unit);
+        nextSide();
+    }
+
+    // One decimal trial finished (or was impossible = counts as died). Faster than before: the two ends of the
+    // frame are tried first -
+    //   1. the far end (just before the next whole frame): works -> the whole frame works, done in 1 run
+    //   2. the near end (just past the whole-frame edge): dies -> nothing past the edge works, done in 2 runs
+    //   3. otherwise the edge lies inside the frame: binary search to 1/4096 frame (kRefineSteps runs)
+    // Many edges are whole frames (a click the game keeps for later - a cube in the air - acts at the start of
+    // the tick, like in CBF): those took 12 runs each before, now 1 or 2.
     void refineResult(bool ok) {
+        if (s.refPhase == 0) {
+            if (ok) { finishEdge(1.f - kEdgeEps * 0.5f); return; }
+            s.refHi = 1.f - kEdgeEps;
+            s.refPhase = 1;
+            s.refMid = kEdgeEps;
+            return;
+        }
+        if (s.refPhase == 1) {
+            if (!ok) { finishEdge(kEdgeEps * 0.5f); return; }
+            s.refLo = kEdgeEps;
+            s.refPhase = 2;
+            s.refIter = 0;
+            s.refMid = (s.refLo + s.refHi) * 0.5f;
+            return;
+        }
         if (ok) s.refLo = s.refMid;
         else s.refHi = s.refMid;
         if (++s.refIter < kRefineSteps) {
@@ -1044,8 +1076,7 @@ namespace {
             return;
         }
         // the edge lies between refLo and refHi (1/4096 frame apart): take the middle
-        fracOf(s.results[s.k], s.dir) = (s.refLo + s.refHi) * 0.5f * static_cast<float>(s.unit);   // in ticks
-        nextSide();
+        finishEdge((s.refLo + s.refHi) * 0.5f);
     }
 
     // the game did not split the tick as asked (time warp, another mod...): this edge stays whole frames
@@ -1703,10 +1734,9 @@ void onReset(PlayLayer* pl) {
     s.snapFrame = -1;            // the first step of the new attempt takes a fresh snapshot
     int f = frameOf(pl);
     // the restart Record mode does itself always starts the recording (a start position or practice mode can
-    // make the first frame bigger than 1, and then the recording never started before)
-    // Record mode stays on after a recording was saved: the next restart from the start records again
-    bool rearm = s.mode == Mode::Record && !s.recording && !active() && f <= 1;
-    if ((s.armed && (f <= 1 || g_forceArm)) || rearm) {
+    // make the first frame bigger than 1, and then the recording never started before). A saved recording
+    // never starts a new one by itself any more (see finishRecording).
+    if (s.armed && (f <= 1 || g_forceArm)) {
         s.armed = false;
         s.recording = true;
         s.macro.clear();

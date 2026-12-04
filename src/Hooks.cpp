@@ -423,9 +423,10 @@ class $modify(KtBaseLayer, GJBaseGameLayer) {
         if (!isHalfTick) kt::autoclick::onStep(this);    // inside the step: recorded like a real click
         GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
         kt::counter::afterStep();
-        // hitbox trail / center line: one point per physics tick (so it follows the TPS), also while counting,
-        // and in the editor's playtest
-        if (!isHalfTick && (ktIsLevel() || ktIsEditor())) kt::hitbox::onTick(this);
+        // hitbox trail / center line: one point per physics tick (so it follows the TPS), and in the editor's
+        // playtest. Not inside a counting burst (thousands of test ticks per second, nobody sees them as a
+        // trail - that work only slowed the count down)
+        if (!isHalfTick && !g_fastForward && (ktIsLevel() || ktIsEditor())) kt::hitbox::onTick(this);
     }
 
     bool ktIsLevel() { return g_ready && static_cast<GJBaseGameLayer*>(g_ready) == this; }
@@ -481,6 +482,10 @@ class $modify(KtBaseLayer, GJBaseGameLayer) {
 
     // Window counter: as many game steps per rendered frame as fit into ~24 ms. Each run that finishes is
     // followed by the respawn for the next one right inside the burst, so dozens of runs fit in one frame.
+    // counting work per drawn frame: a little more than before (24 ms) - more test runs per second, the menu
+    // and the Stop button still react
+    static constexpr auto kBurstBudget = std::chrono::milliseconds(32);
+
     void countBurst(PlayLayer* pl) {
         auto& c = Cfg::get();
         bool bypass = c.tpsBypass && c.tps >= 241.f;
@@ -507,7 +512,7 @@ class $modify(KtBaseLayer, GJBaseGameLayer) {
                 if (plan.kind != kt::counter::StepPlan::Normal && m_resumeTimer > 0) {
                     m_extraDelta = 0.0;
                     GJBaseGameLayer::update(0.f);
-                    if (std::chrono::steady_clock::now() - t0 > std::chrono::milliseconds(24)) break;
+                    if (std::chrono::steady_clock::now() - t0 > kBurstBudget) break;
                     continue;
                 }
                 if (plan.kind == kt::counter::StepPlan::Ticks) {
@@ -546,7 +551,7 @@ class $modify(KtBaseLayer, GJBaseGameLayer) {
                     GJBaseGameLayer::update(dt);
                 }
                 // ~24 ms of counting per drawn frame (the menu and the Stop button still react)
-                if (std::chrono::steady_clock::now() - t0 > std::chrono::milliseconds(24)) break;
+                if (std::chrono::steady_clock::now() - t0 > kBurstBudget) break;
             }
         }
         // the game must actually step while counting; if another mod stops it, say so instead of hanging

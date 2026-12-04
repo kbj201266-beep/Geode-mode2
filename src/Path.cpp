@@ -4,7 +4,8 @@
 // The dummy is an exact copy of the real player (every physics field, see PlayerState.hpp) and uses the game's
 // own collision, so it reacts to blocks, slopes, pads, orbs, speed / gravity / size portals like the real player
 // would - the line goes on through them (an orb is used by the hold line, the released line flies through it).
-// Nothing of that reaches the real level (v1.10.12):
+// Nothing of that reaches the real level (v1.10.12 - v1.10.14):
+//   - the dummy's own trails and particles live in a layer that is never visible (g_hideLayer)
 //   - while the dummy runs, every effect of the things it uses is switched off in Hooks.cpp: the orb's circle,
 //     the pad's bump effect, portal circles and shine, dash effects, camera shake, the jump counter. Before
 //     (up to v1.10.10) these effects really played when the dummy reached an orb / pad / portal, so they lit up
@@ -35,6 +36,10 @@ namespace {
     bool g_simDead = false;
     PlayerObject* g_fake = nullptr;
     PlayLayer* g_owner = nullptr;
+    // The dummy's own trails and particles (wave trail, ship fire, landing dust...) are put into the layer it is
+    // made with. Before, that was the level's object layer, so they could show along the predicted path; now it
+    // is this layer, which is never visible.
+    CCLayer* g_hideLayer = nullptr;
     CCDrawNode* g_node = nullptr;
     std::vector<CCPoint> g_hold, g_free;
     unsigned g_frame = 0;
@@ -234,6 +239,7 @@ void reset() {
     }
     g_owner = nullptr;
     g_node = nullptr;          // belongs to the old level
+    g_hideLayer = nullptr;     // (also the level's: it goes with it)
     g_inter.clear();
     g_count = 0;
     g_built = false;
@@ -258,7 +264,10 @@ void update(PlayLayer* pl) {
     if (g_owner != pl || !g_fake) {
         reset();
         g_owner = pl;
-        g_fake = PlayerObject::create(1, 1, pl, pl->m_objectLayer, false);
+        g_hideLayer = CCLayer::create();
+        g_hideLayer->setVisible(false);
+        pl->m_objectLayer->addChild(g_hideLayer, -1000);
+        g_fake = PlayerObject::create(1, 1, pl, g_hideLayer, false);
         if (!g_fake) return;
         g_fake->retain();
         g_fake->setVisible(false);

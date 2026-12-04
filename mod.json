@@ -7,9 +7,9 @@
     },
     "id": "kbjgd.gd-toolkit",
     "name": "GD Toolkit",
-    "version": "v1.10.14",
+    "version": "v1.10.15",
     "developer": "KBJGD",
-    "description": "Hitboxes, noclip, pathfinder, layout mode, practice music sync, speedhack, physical TPS and a window frame counter.",
+    "description": "Hitboxes, noclip, pathfinder, a path-finding bot, layout mode, practice music sync, speedhack, physical TPS and a window frame counter.",
     "tags": ["gameplay", "utility"],
     "dependencies": {
         "geode.node-ids": {

@@ -244,19 +244,41 @@ namespace {
     int g_lastProg = -1;
     int g_stepHist[16] = {2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2};
     int g_stepIdx = 0;
+    int g_learnSkip = 0;                  // steps right after a reset / respawn that are not measured
     int rawFrame(GJBaseGameLayer* l) {
         return static_cast<int>(std::floor(static_cast<double>(l->m_gameState.m_currentProgress) / g_progStep + 0.5));
     }
-    // once per physics step: how much the progress counter moves per tick
+    // The tick size from the last 16 steps. Before, it was their plain average: ONE odd step (a respawn in
+    // practice mode, a half step) made it 1/16 smaller for the next 16 steps, and since frame = progress / step
+    // every frame number jumped by progress / 32 - about 63 frames at frame 2000, 290 at frame 9000. Inputs you
+    // made right after a practice respawn got those wrong frames, the recording came out of order, and the
+    // counter then refused every shift ("would cross another input": every window 1 frame). Now, when nearly
+    // every step moved the same whole amount (2 at 240 TPS), exactly that amount is the step.
+    double stableStep() {
+        int sum = 0;
+        int cnt[9] = {};
+        for (int v : g_stepHist) {
+            sum += v;
+            if (v >= 1 && v <= 8) ++cnt[v];
+        }
+        double mean = sum / 16.0;
+        int mode = 1;
+        for (int v = 2; v <= 8; ++v) if (cnt[v] > cnt[mode]) mode = v;
+        if (cnt[mode] >= 12 && std::fabs(mean - mode) <= 0.25) return static_cast<double>(mode);
+        return mean;                      // a TPS whose steps really differ (e.g. 1, 1, 2): the average
+    }
+    // once per physics step: how much the progress counter moves per tick (not measured while the player is
+    // dead or in the first steps after a respawn - those are no normal ticks)
     void learnStep(GJBaseGameLayer* l) {
         int p = static_cast<int>(l->m_gameState.m_currentProgress);
-        if (g_lastProg >= 0 && p != g_lastProg) {
+        bool dead = l->m_player1 && l->m_player1->m_isDead;
+        bool measure = !dead && g_learnSkip <= 0;
+        if (g_learnSkip > 0) --g_learnSkip;
+        if (measure && g_lastProg >= 0 && p != g_lastProg) {
             int d = p - g_lastProg;
             if (d >= 1 && d <= 8) {           // not a reset / checkpoint jump
                 g_stepHist[g_stepIdx++ % 16] = d;
-                int sum = 0;
-                for (int v : g_stepHist) sum += v;
-                g_progStep = sum / 16.0;
+                g_progStep = stableStep();
             }
         }
         g_lastProg = p;
@@ -490,6 +512,148 @@ namespace {
         s.relPos.assign(s.clicks.size(), CCPoint(kNoPos, kNoPos));
     }
 
+    // ---------- repairing a recording ----------
+    // Recordings made in practice mode before v1.10.19 could get inputs on wrong frames: right after a respawn
+    // the tick size was measured wrong for 16 steps (see stableStep), so a click made then got a frame number
+    // 60-300 too big, and leftovers of attempts that died stayed in. The inputs were out of order, and the
+    // counter refused to move ANY click ("would cross another input": every window 1 frame, and the first run
+    // died where those inputs were). Every input knows where its player was (its fix), and the recording has the
+    // whole path, one point per tick:
+    //  - an input that is exactly on the path at its frame is right;
+    //  - otherwise it goes to the tick where the path passes its spot (between two ticks: the nearer one; in a
+    //    hole of the path - the ticks right after a respawn that got the wrong numbers - in between);
+    //  - an input whose spot is nowhere on the path is a leftover of an attempt that died: dropped.
+    // Then the inputs are sorted by frame. Of several presses of one player in a row (a real run cannot press
+    // twice without releasing) only the surest one stays; extra releases stay (they change nothing), except
+    // ones put between two ticks next to a surer release. Checked against your replay "rare true layout 2 (1)":
+    // 11 inputs back on their frame, 3 leftover presses removed, nothing out of order any more.
+    struct Repair { int moved = 0, dropped = 0; bool sorted = false; };
+    Repair g_repair;
+    bool g_repaired = false;
+    // what the last load repaired, for the messages ("" = nothing)
+    std::string repairNote() {
+        if (!g_repaired) return "";
+        return " - repaired: " + std::to_string(g_repair.moved) + " inputs put back on their frame, " +
+               std::to_string(g_repair.dropped) + " leftovers removed";
+    }
+
+    bool trackAt(int f, int pl, float& x, float& y) {
+        if (f < 0 || static_cast<size_t>(f) >= s.track.size()) return false;
+        auto const& sn = s.track[static_cast<size_t>(f)].p[pl];
+        if (!sn.ok) return false;
+        x = sn.x;
+        y = sn.y;
+        return true;
+    }
+
+    Repair repairMacro() {
+        Repair rep;
+        auto& m = s.macro;
+        if (m.empty()) return rep;
+        int n = static_cast<int>(s.track.size());
+        constexpr float kExact = 0.05f;
+        // how sure we are about each input's frame: 3 exactly on the path at its own frame (or nothing to check
+        // it with), 2 put into a hole of the path (the ticks the respawned run numbered wrong - its own inputs),
+        // 1 put on another tick where the path is exactly at its spot, 0 put between two ticks of the path
+        std::vector<signed char> conf(m.size(), 3);
+        std::vector<char> keep(m.size(), 1);
+        for (size_t i = 0; i < m.size() && n > 0; ++i) {
+            auto& in = m[i];
+            if (!in.fix || in.frame < 0 || in.frame >= n) continue;     // nothing to check it with: kept as it is
+            int pl = in.p1 ? 0 : 1;
+            float tx, ty;
+            if (trackAt(in.frame, pl, tx, ty) && std::fabs(tx - in.x) <= kExact && std::fabs(ty - in.y) <= kExact)
+                continue;
+            // where does the path pass this spot? (the wrong numbers were too big: mostly behind the frame)
+            int lo = std::max(0, in.frame - std::max(4000, in.frame / 4));
+            int hi = std::min(n - 1, in.frame + 60);
+            int best = -1, bestDist = INT_MAX;
+            bool bestExact = false, bestHole = false;
+            int a = -1;                      // the last tick before f with a path point
+            float ax = 0.f, ay = 0.f;
+            for (int f = lo; f <= hi; ++f) {
+                float bx, by;
+                if (!trackAt(f, pl, bx, by)) continue;
+                if (std::fabs(bx - in.x) <= kExact && std::fabs(by - in.y) <= kExact) {
+                    int d = std::abs(f - in.frame);
+                    if (!bestExact || d < bestDist) { best = f; bestDist = d; bestExact = true; }
+                } else if (!bestExact && a >= 0 && f - a <= 64) {
+                    float lx = std::min(ax, bx), hx = std::max(ax, bx);
+                    if (hx - lx > 1e-4f && in.x >= lx && in.x <= hx) {
+                        float t = (in.x - ax) / (bx - ax);
+                        float yi = ay + t * (by - ay);
+                        bool hole = f - a > 1;
+                        float tolY = hole ? 2.f * (hx - lx) + 5.f : 0.75f;
+                        if (std::fabs(yi - in.y) <= tolY) {
+                            int g = a + static_cast<int>(std::lround(t * static_cast<float>(f - a)));
+                            if (hole) g = std::clamp(g, a + 1, f - 1);     // inside the hole
+                            int d = std::abs(g - in.frame);
+                            if (d < bestDist) { best = g; bestDist = d; bestHole = hole; }
+                        }
+                    }
+                }
+                a = f;
+                ax = bx;
+                ay = by;
+            }
+            if (best < 0) {
+                keep[i] = 0;
+                ++rep.dropped;
+                continue;
+            }
+            if (best != in.frame) {
+                in.frame = best;
+                ++rep.moved;
+            }
+            conf[i] = bestExact ? 1 : (bestHole ? 2 : 0);
+        }
+        std::vector<size_t> order;
+        for (size_t i = 0; i < m.size(); ++i) if (keep[i]) order.push_back(i);
+        for (size_t j = 1; j < order.size(); ++j)
+            if (m[order[j]].frame < m[order[j - 1]].frame) rep.sorted = true;
+        std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return m[a].frame < m[b].frame; });
+        // rows of presses / releases of one player with a moved input in them:
+        //  - presses: a real run never presses twice without releasing - the surest one stays (the first of equals)
+        //  - releases: an extra release changes nothing, so they stay - except ones put between two ticks when a
+        //    surer one is in the same row (such a leftover inside a hold would cut the hold short)
+        for (int pl = 0; pl < 2; ++pl) {
+            std::vector<size_t> mine;
+            for (size_t k : order) if ((m[k].p1 ? 0 : 1) == pl) mine.push_back(k);
+            for (size_t a = 0; a < mine.size();) {
+                size_t b = a;
+                bool anyMoved = false;
+                int top = -1;
+                while (b < mine.size() && m[mine[b]].down == m[mine[a]].down) {
+                    if (conf[mine[b]] < 3) anyMoved = true;
+                    top = std::max(top, static_cast<int>(conf[mine[b]]));
+                    ++b;
+                }
+                if (b - a > 1 && anyMoved) {
+                    bool press = m[mine[a]].down;
+                    bool kept = false;
+                    for (size_t q = a; q < b; ++q) {
+                        size_t k = mine[q];
+                        bool stays;
+                        if (press) {
+                            stays = !kept && conf[k] == top;
+                            if (stays) kept = true;
+                        } else {
+                            stays = conf[k] > 0 || top == 0;
+                        }
+                        if (!stays) { keep[k] = 0; ++rep.dropped; }
+                    }
+                }
+                a = b;
+            }
+        }
+        if (rep.moved == 0 && rep.dropped == 0 && !rep.sorted) return rep;
+        std::vector<Input> out;
+        out.reserve(order.size());
+        for (size_t k : order) if (keep[k]) out.push_back(m[k]);
+        m = std::move(out);
+        return rep;
+    }
+
     std::string encode() {
         std::ostringstream o;
         char b[64];
@@ -686,8 +850,18 @@ namespace {
                 pos = end + 1;
             }
         }
+        // inputs on wrong frames (practice recordings before v1.10.19) are put back on their ticks, see repairMacro.
+        // The window results saved with such a replay belong to the broken clicks: they are dropped (count again).
+        g_repair = repairMacro();
+        g_repaired = g_repair.moved > 0 || g_repair.dropped > 0 || g_repair.sorted;
+        if (g_repaired) {
+            log::warn("[counter] replay repaired: {} inputs put back on their tick, {} leftovers dropped{} - {} inputs "
+                      "now, its old window results are dropped (count it again)", g_repair.moved, g_repair.dropped,
+                      g_repair.sorted ? ", order fixed" : "", s.macro.size());
+            buildClicks();
+        }
         // decimal edges (line 11)
-        if (!oldUnits) {
+        if (!oldUnits && !g_repaired) {
             size_t idx = 0, pos = 0;
             auto& str = lines[10];
             while (pos < str.size() && idx < s.results.size()) {
@@ -806,6 +980,13 @@ namespace {
             log::info("[counter] recording ended: nothing recorded");
             return;
         }
+        {
+            // the same check as on loading (see repairMacro): a new recording should never need it any more
+            auto rep = repairMacro();
+            if (rep.moved > 0 || rep.dropped > 0 || rep.sorted)
+                log::warn("[counter] recording repaired before saving: {} inputs put back on their tick, {} dropped{}",
+                          rep.moved, rep.dropped, rep.sorted ? ", order fixed" : "");
+        }
         buildClicks();
         buildCues();
         s.path.clear();
@@ -827,7 +1008,15 @@ namespace {
         if (!hasSelection()) return false;
         auto r = utils::file::readString(replayPath(s.names[s.sel]));
         if (!r.isOk()) return false;
-        decode(r.unwrap());
+        std::string text = r.unwrap();
+        decode(text);
+        if (g_repaired) {
+            // the file itself is only rewritten when it is counted (its results are saved); the original is kept
+            // once as "<name>.ktr.bak" (not in the replay list)
+            auto bak = replaysDir();
+            bak /= (s.names[s.sel] + ".ktr.bak");
+            if (!utils::file::readString(bak).isOk()) (void)utils::file::writeString(bak, text);
+        }
         return true;
     }
 
@@ -1813,6 +2002,7 @@ bool onComplete(PlayLayer*) {
 // Called after every level reset AND every checkpoint load.
 void onReset(PlayLayer* pl) {
     g_lastProg = -1;             // the progress counter jumped: the next step starts measuring again
+    g_learnSkip = 3;             // ... and the first steps of a respawn are no normal ticks (see stableStep)
     if (active()) {
         // after a checkpoint respawn the game's frame counter may not continue where the checkpoint was
         // taken: line our frames up with the checkpoint (plus the calibration offset of the control run)
@@ -1970,11 +2160,13 @@ std::string startCounting() {
     if (bot::searching()) return "Pathfinder v2 is searching - stop it first";
     finishRecording();                   // Record mode: save what was recorded (the furthest attempt)
     if (s.mode != Mode::Disabled) s.mode = Mode::Disabled;    // no Record / Playback while counting
+    g_repaired = false;
     if (!loadSelected() && s.macro.empty()) {
         s.msg = "No replay - Replay tab: Record, play, then Count";
         log::info("[counter] count: no replay");
         return s.msg;
     }
+    std::string fixNote = repairNote();
     buildClicks();
     if (s.clicks.empty()) {
         s.msg = "\"" + currentName() + "\" has no clicks - record a longer run";
@@ -2044,7 +2236,7 @@ std::string startCounting() {
     std::string tpsNote = applyReplayTps();     // count at the TPS the replay was recorded at
     log::info("[counter] count started: \"{}\", {} inputs, {} clicks, {} TPS", currentName(), s.macro.size(), nc,
               currentTpsInt());
-    return "Counting " + std::to_string(nc) + " clicks of \"" + currentName() + "\"" + tpsNote +
+    return "Counting " + std::to_string(nc) + " clicks of \"" + currentName() + "\"" + tpsNote + fixNote +
            " - close the menu and resume";
 }
 
@@ -2244,7 +2436,7 @@ std::string loadReplay() {
     if (!loadSelected()) return "Could not read the file";
     if (auto pl = PlayLayer::get()) syncCues(frameOf(pl));
     s.msg = "Loaded " + s.names[s.sel];
-    return "Loaded \"" + s.names[s.sel] + "\" (" + std::to_string(s.clicks.size()) + " clicks)";
+    return "Loaded \"" + s.names[s.sel] + "\" (" + std::to_string(s.clicks.size()) + " clicks)" + repairNote();
 }
 
 std::string deleteReplay() {

@@ -8,16 +8,16 @@
 //    switch from the tick of the death BACKWARDS (the latest first): a press where it was not holding, a release
 //    where it was. When every switch after a piece of the way loses, the switch before it was wrong: it goes
 //    back to that one and tries its next tick (a depth-first search).
-//  - v1.10.18: a switch that does not get the player past the place where the try before it died (going up
-//    dies at a saw, letting go dies at the spike below it) is not followed up with more switches: the mistake
-//    lies earlier, so it goes straight back and moves the switch before 1 tick at a time (press 1 tick earlier,
-//    then let go 1 tick earlier ...) until a way gets past. Before, it tried every later switch after every one
-//    of those first - thousands of tries in which the wave / ship seemed to only go up and never back off. If
-//    that finds nothing, 1 and then 2 such switches in a row are allowed, then every tick.
 //  - Only ticks where a switch can change anything are tried: a cube jumps only on the ground or on an orb, a
 //    release only matters for the ship / wave / robot / dash orbs / on the ground... In the air one tick right
 //    before the landing stands for all the others. Ticks where something happens (a pad, a portal, landing,
 //    taking off) are always tried. If that finds nothing at all, it starts over trying every tick.
+//  - Flying (ship, wave, UFO, swing), v1.10.19: when going down after a release dies and going up there (the
+//    latest press) dies at the same spot too - a saw above, a spike below - the release before was too late. It
+//    lets go 1 tick earlier at once, then 2, 3 ... until the player gets past that spot. Before, it first tried
+//    every other press after the late release with all their switches (thousands of tries, it seemed to only go
+//    up and never back off). Nothing is thrown away: the pieces put aside are tried afterwards like before, if
+//    letting go earlier does not get past. (Trying every tick, the last pass, works exactly as before.)
 //  - Above 240 TPS every (TPS / 240)-th tick is tried first, the ticks between them afterwards.
 //  - It remembers every state a try went through (tick, button, position, speed, y speed, mode, gravity,
 //    size...). A try that reaches one of them stops right there - from there it would only repeat what another
@@ -39,6 +39,7 @@
 #include <chrono>
 #include <climits>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -54,12 +55,10 @@ namespace {
     constexpr int kValidate = 6;              // ticks after a checkpoint load compared with the recorded run
     constexpr int kTableBits = 22;            // tried states remembered: 4 million (32 MB), then it starts over
     constexpr float kCanonSeconds = 90.f;     // "press earlier / let go later" stops after this long
-    // a switch "gets further" than the run before it when it dies at least this far (x, 1 block) or half a second
-    // later than that run did (see searchEnded)
-    constexpr float kProgressX = 30.f;
-    // first only switches that get further are followed up; if that finds nothing, 1 and then 2 switches in a
-    // row that get no further are allowed, then every tick (fullMode)
-    constexpr int kMaxExtra = 2;
+    // back-off (flying): "died at the same spot" = within 1.5 blocks (x) and 1/4 s of the death before
+    constexpr float kSameSpotX = 45.f;
+    constexpr uint32_t kFlyMask = 0x4Bu;      // flagsOf bits of player 1: ship, UFO, wave, swing
+    constexpr float kNoSpot = -1e9f;
 
     enum class Phase { Search, Canon, Verify };
     enum class End { None, Dead, Covered, Done, Converged, Bad, TooLong };
@@ -88,12 +87,14 @@ namespace {
         int start = 0;                        // tick of the switch (the input happens at the start of this tick)
         bool held = false;
         int end = -1;                         // tick its own run died / stopped, -1 = not run yet
-        float deathX = 0.f;                   // where (x) its own run died / stopped
-        int np = 0;                           // switches in a row (ending with this one) that got no further than
-                                              // the run before them (see searchEnded)
         std::vector<int> cands;               // ticks to try for the switch after it, in order
         size_t next = 0;
         std::vector<TickRec> rec;             // ticks start .. end of its own run
+        int kids = 0;                         // switches after it that were run
+        // back-off (see backOff): the spot the pieces after this one must get past (kNoSpot = none running), and
+        // the pieces after it that were put aside meanwhile - tried once its own switches are used up
+        float backX = kNoSpot;
+        std::vector<Seg> later;
     };
 
     // ticks of one canon / verify run
@@ -166,8 +167,6 @@ namespace {
         std::vector<Seg> path;
         Table seen;
         bool fullMode = false;                // every tick is tried (the likely ticks found nothing)
-        int lmax = 0;                         // switches in a row that may get no further before it backs off
-        int cut = 0;                          // switches not followed up (they got no further)
         // ---- the found way ----
         std::vector<Sw> fin, finFirst;        // its switches (finFirst: as the search found them)
         int finEnd = 0, firstEnd = 0;         // tick the end was reached
@@ -206,6 +205,7 @@ namespace {
         int tps = 240, cpEvery = 60, stride = 1;
         int check = 0;                        // after a checkpoint load: 0 = exact compare, 1 = rounded, 2 = none
         int runs = 0, badCps = 0, goodCps = 0, badTotal = 0, lost = 0, covered = 0;
+        int backoffs = 0;                     // releases moved earlier by the back-off (see backOff)
         float bestX = 0.f;
         Clock::time_point t0, rateT, logT;
         int rateRuns = 0;
@@ -561,24 +561,29 @@ namespace {
                 Seg child;
                 child.start = c;
                 child.held = !top.held;
-                g.path.push_back(std::move(child));
+                ++top.kids;
+                g.path.push_back(std::move(child));     // (top is not used after this)
                 g.needLoad = true;
                 ++g.serial;
                 return;
             }
+            // its own switches are used up: the pieces the back-off put aside come back now (the one that got
+            // furthest first) and go on where they stopped - before, they would have been tried right away
+            if (!top.later.empty()) {
+                size_t pick = 0;
+                for (size_t j = 1; j < top.later.size(); ++j) {
+                    auto const& a = top.later[j].rec;
+                    auto const& b = top.later[pick].rec;
+                    if (!a.empty() && (b.empty() || a.back().p[0].x > b.back().p[0].x)) pick = j;
+                }
+                Seg back = std::move(top.later[pick]);
+                top.later.erase(top.later.begin() + static_cast<std::ptrdiff_t>(pick));
+                top.backX = kNoSpot;
+                g.path.push_back(std::move(back));     // (top is not used after this)
+                ++g.serial;
+                continue;
+            }
             failTop();
-        }
-        if (!g.fullMode && g.lmax < kMaxExtra) {
-            // nothing found when only switches that get further are followed up: again, now also allowing one
-            // more switch in a row that gets no further (some spots need two quick switches before the obstacle)
-            ++g.lmax;
-            g.seen.clear();
-            releaseCps();
-            g.path.push_back(Seg{});
-            g.needLoad = true;
-            ++g.serial;
-            log::info("[bot] no way yet - now allowing {} switch(es) in a row that get no further", g.lmax);
-            return;
         }
         if (!g.fullMode) {
             // the likely ticks found nothing: everything again, every tick tried
@@ -594,6 +599,58 @@ namespace {
         }
         stopSearch("Pathfinder v2: no way found - every try loses (one button is not enough, or try another TPS)",
                    true);
+    }
+
+    float deathX(Seg const& s) { return s.rec.empty() ? 0.f : s.rec.back().p[0].x; }
+
+    // Back-off for flying (v1.10.19, see the top of the file). Called when the run of the newest segment ended.
+    //   rel  = a piece that starts with a release (going down), its parent `up` held the button
+    //   top  = the latest press tried in `rel` (going up again)
+    // Both died at the same spot (going down hit the spike, going up the saw): the release was too late. `rel` is
+    // put aside (with everything it still has to try) and `up` tries its next tick - the release 1 tick earlier,
+    // the candidates go latest first. Each earlier release is checked the same way, against the FIRST spot, until
+    // one gets past it; then the search goes on normally from there. The pieces put aside come back when `up`
+    // has nothing else left (pickNext), so nothing the search did before is lost - only the order changes.
+    // Returns true if it backed off (the next try is already picked).
+    bool backOff(int d, End kind, int e) {
+        if (g.fullMode || d < 2) return false;
+        Seg& top = g.path[d];
+        // a piece after a release ended while a back-off runs at its parent: if it got past the spot, done
+        if (!top.held) {
+            Seg& up = g.path[d - 1];
+            if (up.backX > kNoSpot / 2 && deathX(top) > up.backX + kSameSpotX) {
+                up.backX = kNoSpot;
+                log::info("[bot] back-off: letting go earlier got past the spot");
+            }
+            return false;
+        }
+        Seg& rel = g.path[d - 1];
+        Seg& up = g.path[d - 2];
+        if (rel.held || rel.kids != 1 || rel.end < 0 || rel.rec.empty() || top.rec.empty()) return false;
+        if (kind != End::Dead) return false;                                  // (joined another try: no news)
+        if (((rel.rec.back().fl | top.rec.back().fl) & kFlyMask) == 0) return false;     // not flying
+        bool running = up.backX > kNoSpot / 2;
+        float spot = running ? up.backX : deathX(rel);
+        bool same = deathX(top) <= spot + kSameSpotX && deathX(rel) <= spot + kSameSpotX &&
+                    (running || (std::fabs(deathX(top) - deathX(rel)) <= kSameSpotX && e - rel.end <= g.tps / 4));
+        if (!same) {
+            if (running && deathX(top) > spot + kSameSpotX) {
+                up.backX = kNoSpot;              // going up from the earlier release got past: done
+                log::info("[bot] back-off: got past the spot");
+            }
+            return false;
+        }
+        if (!running) up.backX = spot;
+        ++g.backoffs;
+        failTop();                                   // the press: dead at the spot
+        // `rel` is put aside (its checkpoints go, a later try from there starts at an earlier one)
+        dropCpsFrom(static_cast<int>(g.path.size()) - 1);
+        Seg aside = std::move(g.path.back());
+        g.path.pop_back();
+        g.path.back().later.push_back(std::move(aside));
+        ++g.serial;
+        pickNext();                                  // `up`'s next tick: the release 1 tick earlier
+        return true;
     }
 
     void startCanon();
@@ -664,34 +721,6 @@ namespace {
         top.end = e;
         size_t len = static_cast<size_t>(e - top.start + 1);
         if (top.rec.size() > len) top.rec.resize(len);
-        top.deathX = top.rec.empty() ? g.runX : top.rec.back().p[0].x;
-        // Did this switch get the player further than the run before it (past the place where that one died)?
-        // A switch that dies at the same obstacle anyway is not followed up with more switches after it: the
-        // mistake lies EARLIER. Example (wave / ship): going up dies at a saw, letting go there dies at the spike
-        // below it - neither gets past. Before, the search still tried every later switch after every one of
-        // those (thousands of tries, it seemed to "only go up" and never back off). Now it goes back to the switch
-        // before at once and moves it 1 tick at a time (press 1 tick earlier, then let go 1 tick earlier ...)
-        // until a way gets past.
-        bool expand = true;
-        if (d > 0 && !g.fullMode) {
-            auto const& par = g.path[d - 1];
-            if (kind == End::Covered) {
-                top.np = par.np;             // it joined a try that already went on from there
-            } else {
-                bool further = e > par.end && (std::fabs(top.deathX - par.deathX) > kProgressX || e - par.end > g.tps / 2);
-                top.np = further ? 0 : par.np + 1;
-            }
-            expand = top.np <= g.lmax;
-        }
-        if (!expand) {
-            // (its states are not remembered: from another way the same state may be worth following up)
-            ++g.cut;
-            top.cands.clear();
-            top.next = 0;
-            ++g.serial;
-            pickNext();
-            return;
-        }
         // its states are remembered: a later try that reaches one of them goes this way from there
         for (size_t i = 0; i < top.rec.size(); ++i) {
             int t = top.start + static_cast<int>(i);
@@ -700,6 +729,7 @@ namespace {
         }
         buildCands(top);
         ++g.serial;
+        if (backOff(d, kind, e)) return;
         pickNext();
     }
 
@@ -912,9 +942,9 @@ namespace {
         g.logT = Clock::now();
         if (g.phase == Phase::Search) {
             log::info("[bot] {} tries ({:.0f}/s), now {:.0f}% best {:.0f}%, depth {}, {} checkpoints ({} bad), {} "
-                      "stopped early, {} not followed up, {} states{}", g.runs, g.rate, pctOf(g.runX), pctOf(g.bestX),
-                      g.path.size(), g.cps.size(), g.badTotal, g.covered, g.cut, g.seen.used,
-                      g.fullMode ? ", every tick" : fmt::format(", level {}", g.lmax));
+                      "stopped early, {} let go earlier, {} states{}", g.runs, g.rate, pctOf(g.runX), pctOf(g.bestX),
+                      g.path.size(), g.cps.size(), g.badTotal, g.covered, g.backoffs, g.seen.used,
+                      g.fullMode ? ", every tick" : "");
         } else if (g.phase == Phase::Canon) {
             log::info("[bot] moving switches: {} / {} ({} moved, {} tries)", g.canonK, g.fin.size(), g.cMoved, g.cRuns);
         }
@@ -1027,8 +1057,6 @@ std::string start() {
     g.on = true;
     g.phase = Phase::Search;
     g.fullMode = false;
-    g.lmax = 0;
-    g.cut = 0;
     g.seen.init();
     g.path.push_back(Seg{});
     double t = Cfg::get().currentTps();
@@ -1038,6 +1066,7 @@ std::string start() {
     g.cpEvery = std::max(30, g.tps / 5);
     g.check = 0;
     g.runs = g.badCps = g.goodCps = g.badTotal = g.lost = g.covered = 0;
+    g.backoffs = 0;
     g.cMoved = g.cRuns = 0;
     g.bestX = g.runX = 0.f;
     g.rate = 0.f;

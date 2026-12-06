@@ -74,6 +74,12 @@ namespace {
         FastForward() { g_fastForward = true; }
         ~FastForward() { g_fastForward = false; }     // never stays on, whatever happens inside the burst
     };
+    // the pathfinder preview, or a Pathfinder v2 burst: effects nobody sees (circles, particles, shakes, shines,
+    // the respawn flash) are skipped - inside a burst they only cost time. NOT while the window counter counts:
+    // its runs stay exactly the game's own (v1.10.16 skipped them there too and stepped 8 ticks per update -
+    // clicks were skipped and the windows came out wrong).
+    bool botBurstNow() { return g_fastForward && kt::bot::searching(); }
+    bool quietFx() { return kt::path::simulating() || botBurstNow(); }
 
     // the level that finished loading and has not been left yet. Nothing of the mod draws or simulates
     // outside of it: the game already runs frames while a level is still loading.
@@ -320,6 +326,14 @@ class $modify(KtPlayLayer, PlayLayer) {
         kt::safe::onAttemptStart(this, false);          // a new attempt starts clean (if no tool is on)
     }
 
+    // Pathfinder v2 restarts the level thousands of times inside a burst: the song is not started over every time
+    // (that only cost time). It starts normally with the restart after the search. (Not while counting: the
+    // counter's runs stay exactly the game's own.)
+    void startMusic() {
+        if (botBurstNow()) return;
+        PlayLayer::startMusic();
+    }
+
     // a practice checkpoint is placed: the bot recorder remembers the whole player with it
     void storeCheckpoint(CheckpointObject* cp) {
         PlayLayer::storeCheckpoint(cp);
@@ -479,16 +493,16 @@ class $modify(KtBaseLayer, GJBaseGameLayer) {
         GJBaseGameLayer::gameEventTriggered(event, material, playerID);
     }
 
-    // pathfinder preview: a pad / orb / portal the dummy uses never shakes the camera
+    // pathfinder preview (and counting / Pathfinder v2 bursts): a pad / orb / portal never shakes the camera
     void shakeCamera(float duration, float strength, float interval) {
-        if (kt::path::simulating()) return;
+        if (quietFx()) return;
         GJBaseGameLayer::shakeCamera(duration, strength, interval);
     }
-    // pathfinder preview: particles of a pad / orb / portal the dummy uses are made (the game expects them) but
+    // pathfinder preview (and bursts): particles of a pad / orb / portal are made (the game expects them) but
     // never shown, and they stop at once
     CCParticleSystemQuad* spawnParticle(char const* plist, int zOrder, tCCPositionType type, CCPoint pos) {
         auto p = GJBaseGameLayer::spawnParticle(plist, zOrder, type, pos);
-        if (p && kt::path::simulating()) {
+        if (p && quietFx()) {
             p->setVisible(false);
             p->stopSystem();
         }
@@ -502,6 +516,21 @@ class $modify(KtBaseLayer, GJBaseGameLayer) {
         g_tpsStep = 0.0;
     }
 
+    // One update of a counting / Pathfinder v2 burst: exactly like v1.10.15 - 240 TPS: one update of 1/60 s (the
+    // game's own 4 steps), Physical TPS: one tick of your TPS. v1.10.16 ran 8 ticks per update (and at Physical
+    // TPS several ticks per update): part of GD's work happens once per update, not once per tick, so the runs
+    // were no longer the same as your recording - the counter skipped clicks and every window came out alike.
+    void burstStep(bool bypass, double tps) {
+        if (bypass) tpsTick(tps);
+        else GJBaseGameLayer::update(1.f / 60.f);
+    }
+
+    // work per drawn frame of a counting / Pathfinder v2 burst: as much as possible (~14 drawn frames per
+    // second), but the menu stays smooth while it is open
+    static std::chrono::milliseconds burstBudget() {
+        return kt::ui::isOpen() ? std::chrono::milliseconds(20) : std::chrono::milliseconds(70);
+    }
+
     // the TPS you set (Physical TPS), never below 240
     static double userTps() {
         auto& c = Cfg::get();
@@ -509,24 +538,24 @@ class $modify(KtBaseLayer, GJBaseGameLayer) {
         return std::max(240.0, t);
     }
 
-    // Window counter: as many game steps per rendered frame as fit into ~24 ms. Each run that finishes is
-    // followed by the respawn for the next one right inside the burst, so dozens of runs fit in one frame.
-    // counting work per drawn frame: a little more than before (24 ms) - more test runs per second, the menu
-    // and the Stop button still react
-    static constexpr auto kBurstBudget = std::chrono::milliseconds(32);
-
+    // Window counter: as many game steps per rendered frame as fit into the burst budget (burstBudget). Each run
+    // that finishes is followed by the respawn for the next one right inside the burst, so dozens of runs fit in
+    // one frame. The steps themselves are the same as in v1.10.15 (burstStep); the decimal runs keep their exact
+    // steps.
     void countBurst(PlayLayer* pl) {
         auto& c = Cfg::get();
         bool bypass = c.tpsBypass && c.tps >= 241.f;
         double tps = bypass ? userTps() : 240.0;
         float dt = 1.f / 60.f;                              // 240 TPS: 4 ticks per call
         auto t0 = std::chrono::steady_clock::now();
+        auto budget = burstBudget();
         int stepsBefore = g_steps;
         {
             FastForward ff;
-            for (int i = 0; i < 4000; ++i) {
+            for (int i = 0; i < 20000; ++i) {
                 kt::counter::update(pl);                     // finish the run / respawn for the next one
                 if (!kt::counter::isCounting()) break;
+                if (PlayLayer::get() != pl) break;
                 if (kt::counter::pendingReset()) continue;
                 // decimal windows: whole ticks up to the moved input, then its tick split in two steps with the
                 // input in between (like Click Between Frames). GD's own rounding to whole ticks is bypassed only
@@ -541,7 +570,7 @@ class $modify(KtBaseLayer, GJBaseGameLayer) {
                 if (plan.kind != kt::counter::StepPlan::Normal && m_resumeTimer > 0) {
                     m_extraDelta = 0.0;
                     GJBaseGameLayer::update(0.f);
-                    if (std::chrono::steady_clock::now() - t0 > kBurstBudget) break;
+                    if (std::chrono::steady_clock::now() - t0 > budget) break;
                     continue;
                 }
                 if (plan.kind == kt::counter::StepPlan::Ticks) {
@@ -574,13 +603,12 @@ class $modify(KtBaseLayer, GJBaseGameLayer) {
                     GJBaseGameLayer::update(static_cast<float>(tick));
                     g_forcedDelta = 0.0;
                     kt::counter::cbfSplitDone();
-                } else if (bypass) {
-                    tpsTick(tps);                            // one real tick of your TPS
                 } else {
-                    GJBaseGameLayer::update(dt);
+                    burstStep(bypass, tps);                  // plain run (see burstStep)
                 }
-                // ~24 ms of counting per drawn frame (the menu and the Stop button still react)
-                if (std::chrono::steady_clock::now() - t0 > kBurstBudget) break;
+                if (PlayLayer::get() != pl) break;
+                // the burst budget per drawn frame (the menu and the Stop button still react)
+                if (std::chrono::steady_clock::now() - t0 > budget) break;
             }
         }
         // the game must actually step while counting; if another mod stops it, say so instead of hanging
@@ -609,17 +637,17 @@ class $modify(KtBaseLayer, GJBaseGameLayer) {
         bool bypass = c.tpsBypass && c.tps >= 241.f;
         double tps = bypass ? userTps() : 240.0;
         auto t0 = std::chrono::steady_clock::now();
+        auto budget = burstBudget();
         int stepsBefore = g_steps;
         {
             FastForward ff;
-            for (int i = 0; i < 20000; ++i) {
-                if (std::chrono::steady_clock::now() - t0 > kBurstBudget) break;
+            for (int i = 0; i < 50000; ++i) {
+                if (std::chrono::steady_clock::now() - t0 > budget) break;
                 kt::bot::update(pl);                       // finish the try / load the next one
                 if (!kt::bot::searching()) break;
                 if (PlayLayer::get() != pl) break;
                 if (kt::bot::busy()) continue;
-                if (bypass) tpsTick(tps);                  // one real tick of your TPS
-                else GJBaseGameLayer::update(1.f / 60.f);  // 240 TPS: 4 ticks
+                burstStep(bypass, tps);                    // (see burstStep)
                 if (PlayLayer::get() != pl) break;
             }
         }
@@ -820,28 +848,34 @@ class $modify(KtPlayer, PlayerObject) {
 
     // Pathfinder: the preview dummy uses orbs, pads and portals (so its line follows them), but none of their
     // effects may show in the level - before, they lit up while you were only getting close to them
+    // (the same inside counting / Pathfinder v2 bursts: thousands of test runs, nobody sees their effects)
     void playBumpEffect(int type, GameObject* obj) {
-        if (kt::path::simulating()) return;
+        if (quietFx()) return;
         PlayerObject::playBumpEffect(type, obj);
     }
     void spawnPortalCircle(ccColor3B color, float radius) {
-        if (kt::path::simulating()) return;
+        if (quietFx()) return;
         PlayerObject::spawnPortalCircle(color, radius);
     }
     void spawnCircle() {
-        if (kt::path::simulating()) return;
+        if (quietFx()) return;
         PlayerObject::spawnCircle();
     }
     void spawnDualCircle() {
-        if (kt::path::simulating()) return;
+        if (quietFx()) return;
         PlayerObject::spawnDualCircle();
     }
     void playSpiderDashEffect(CCPoint from, CCPoint to) {
-        if (kt::path::simulating()) return;
+        if (quietFx()) return;
         PlayerObject::playSpiderDashEffect(from, to);
     }
+    // the respawn flash: a Pathfinder v2 burst respawns thousands of times
+    void playSpawnEffect() {
+        if (botBurstNow()) return;
+        PlayerObject::playSpawnEffect();
+    }
     void incrementJumps() {
-        if (kt::path::simulating()) return;      // the dummy's jumps are not your jumps (stats)
+        if (quietFx()) return;      // the dummy's / the test runs' jumps are not your jumps (stats)
         PlayerObject::incrementJumps();
     }
 
@@ -977,7 +1011,7 @@ class $modify(KtLayoutObject, GameObject) {
     }
     // pathfinder preview: a portal / pad the dummy uses does not shine
     void playShineEffect() {
-        if (kt::path::simulating()) return;
+        if (quietFx()) return;
         GameObject::playShineEffect();
     }
 };
@@ -985,7 +1019,7 @@ class $modify(KtLayoutObject, GameObject) {
 // Pathfinder preview: an orb the dummy uses shows no circle (the jump itself still happens for the dummy)
 class $modify(KtRingObject, RingObject) {
     void spawnCircle() {
-        if (kt::path::simulating()) return;
+        if (quietFx()) return;
         RingObject::spawnCircle();
     }
     // the dummy used the orb: no animation, only marked as used for the rest of this preview (Path.cpp puts the
@@ -1007,7 +1041,7 @@ class $modify(KtRingObject, RingObject) {
 class $modify(KtCircleWave, CCCircleWave) {
     static CCCircleWave* create(float startRadius, float endRadius, float duration, bool fadeIn, bool easeOut) {
         auto r = CCCircleWave::create(startRadius, endRadius, duration, fadeIn, easeOut);
-        if (r && kt::path::simulating()) r->setVisible(false);
+        if (r && quietFx()) r->setVisible(false);
         return r;
     }
 };

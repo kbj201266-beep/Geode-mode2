@@ -798,6 +798,7 @@ class $modify(KtPlayer, PlayerObject) {
             p->updateRotation(a);
             clearCollisionLog(p);
         };
+        kt::counter::noteSplitMoving(sp.p1 ? split1 : split2);
         g_cbfMid = true;
         if (split1) partBefore(this, ground1);
         if (split2) partBefore(p2, ground2);

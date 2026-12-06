@@ -242,7 +242,7 @@ namespace {
         g_lastVersion = counter::version();
         auto& c = all[idx];
         auto& cfg = Cfg::get();
-        float tps = cfg.currentTps();
+        float tps = cfg.windowTps();       // the replay's TPS (its windows are in its ticks)
         // length in game ticks: with decimals when they were measured (CBF windows), else whole frames
         float len = c.exact > 0.001f ? c.exact : static_cast<float>(std::max(1, c.window));
         std::string text;

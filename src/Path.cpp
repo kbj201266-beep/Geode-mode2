@@ -27,12 +27,14 @@
 //   - breakable blocks act as normal blocks (they would break).
 //
 // Speed: the dummy only runs while the line is on screen (it stops at the screen edge - the rest would not be
-// seen), and the lines are worked out every second frame.
+// seen), and the lines are worked out every second frame - every third / fourth when that takes long on the
+// device (v1.10.18), drawn with one segment per 2 ticks.
 //
 // GD's physics works in "60 fps frame" units: one 240 TPS tick is dt = 0.25.
 #include "Common.hpp"
 #include "PlayerState.hpp"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 
 using namespace geode::prelude;
@@ -52,6 +54,8 @@ namespace {
     CCDrawNode* g_node = nullptr;
     std::vector<CCPoint> g_hold, g_free;
     unsigned g_frame = 0;
+    int g_every = 2;          // the lines are worked out every g_every-th frame (2..4, see update)
+    float g_costMs = 0.f;     // how long that takes (smoothed)
 
     // every object that is not a plain block / slope / spike / decoration, sorted by x
     std::vector<GameObject*> g_inter;
@@ -239,8 +243,15 @@ namespace {
 
     void draw() {
         g_node->clear();
+        // one segment per 2 ticks (half the drawing work, the line looks the same), the last point always
         auto line = [](std::vector<CCPoint> const& v, ccColor4F col) {
-            for (size_t i = 1; i < v.size(); ++i) g_node->drawSegment(v[i - 1], v[i], 0.9f, col);
+            if (v.size() < 2) return;
+            size_t prev = 0;
+            for (size_t i = 2; i < v.size(); i += 2) {
+                g_node->drawSegment(v[prev], v[i], 0.9f, col);
+                prev = i;
+            }
+            if (prev != v.size() - 1) g_node->drawSegment(v[prev], v.back(), 0.9f, col);
         };
         line(g_hold, {0.3f, 1.f, 0.5f, 0.9f});
         line(g_free, {1.f, 0.35f, 0.35f, 0.9f});
@@ -280,6 +291,8 @@ void reset() {
     g_hold.clear();
     g_free.clear();
     g_sim = false;
+    g_every = 2;
+    g_costMs = 0.f;
 }
 
 void forget() {
@@ -314,9 +327,21 @@ void update(PlayLayer* pl) {
     bool wasHidden = !g_node->isVisible();
     if (wasHidden) g_node->setVisible(true);
 
-    // every second frame is enough for a smooth line (the line just switched on: worked out at once)
-    bool now = wasHidden || (++g_frame & 1) == 0 || g_hold.empty();
+    // every second frame is enough for a smooth line (the line just switched on: worked out at once). When
+    // working it out takes long on this device / level (many objects), only every third or fourth frame - the
+    // game stays smooth instead of the line being fresh every frame.
+    ++g_frame;
+    bool now = wasHidden || g_hold.empty() || (g_frame % static_cast<unsigned>(g_every)) == 0;
     if (!now) return;
+    auto t0 = std::chrono::steady_clock::now();
+    struct Timer {
+        std::chrono::steady_clock::time_point t0;
+        ~Timer() {
+            float ms = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            g_costMs = g_costMs * 0.8f + ms * 0.2f;
+            g_every = g_costMs > 6.f ? 4 : g_costMs > 3.f ? 3 : 2;
+        }
+    } timer{t0};
 
     ensureCache(pl);
     int steps = std::max(10, c.pathLen) * 4;   // length is in 60 fps frames -> 4 ticks each

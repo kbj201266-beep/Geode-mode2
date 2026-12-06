@@ -24,7 +24,8 @@
 //              3) when done, the level restarts from the beginning and the bot plays the replay (Playback).
 //   The first run follows the recording (its recorded path, or the frame fixes of older replays), so a replay
 //   recorded in practice mode is counted to the end; a trial follows it only until just before the input
-//   it tests. A click that cannot be reproduced is skipped ("?") and counting goes on with the next one.
+//   it tests. A click that a checkpoint / restart cannot reproduce is tried following the recording right up to
+//   the click, and if even that fails it is counted against the unchanged run's end ("~") - never skipped.
 //   Speed: while counting, the game is stepped as many times per rendered frame as fit into ~14 ms (only one
 //   picture is drawn per frame), so counting runs as fast as the device allows.
 //  - Play:     while you (or the bot) play, every click / release shows its window one by one as you reach it.
@@ -131,7 +132,9 @@ namespace {
         int pendingIdx = -1;                 // which checkpoint is being loaded
         std::vector<char> relMatters;        // per click: the release changes the path (ship, wave, robot)
         // per click: -1 not tested, 1 checkpoint replays exactly, 0 checkpoint broken -> testing a full restart,
-        //            2 full restart verified, 3 not reproducible at all (skipped, shown as "?")
+        //            2 full restart verified, 5 full restart that follows the recording up to the click itself
+        //            (tried when 2 fails), 4 counted against the unchanged run's own end (when 5 fails too).
+        //            3 ("not reproducible, skipped") is not used any more: every click is counted.
         std::vector<signed char> cpOk;
         int broken = 0;                      // clicks that could not be reproduced
         std::vector<std::string> notes;      // per click: how it was counted (Copy Info)
@@ -209,6 +212,7 @@ namespace {
         std::vector<Split> splits;
         size_t splitIdx = 0;
         bool splitBroken = false;            // the game did not split the tick as asked: result unknown
+        bool splitMoving = true;             // the moved input's player moved in parts (not buffering), see Hooks.cpp
         int refineFails = 0;                 // broken splits in this count (5 -> decimals switched off)
         bool refineOff = false;
         float lastX = 0.f, tickDx = 0.f;     // player x before this tick, and how far it moved in one tick
@@ -441,6 +445,8 @@ namespace {
     int cueKey() { return (Cfg::get().preciseCount ? 1 : 0) | (Cfg::get().showFree ? 2 : 0); }
 
     void buildCues() {
+        // the windows are in the replay's ticks: they are shown as frames at ITS TPS (see Cfg::windowTps)
+        Cfg::get().countTps = static_cast<float>(std::clamp(s.replayTps, 240, kMaxTps));
         s.cues = collectCues();
         s.cueKeyUsed = cueKey();
         s.multiGapUsed = std::clamp(Cfg::get().multiGap, 0, 24);
@@ -828,6 +834,11 @@ namespace {
     // ---------- trial construction ----------
     bool makeRefineTrial(int click, int side);
 
+    // the click's runs follow the recorded path right up to the input being tested (cpOk 5 and 4, see finish)
+    bool followsToInput(int click) {
+        return click >= 0 && click < static_cast<int>(s.cpOk.size()) && (s.cpOk[click] == 5 || s.cpOk[click] == 4);
+    }
+
     // the press is moved on its own when its release matters (ship, wave, robot: the hold length changes the path)
     bool pressAlone(int click) { return click < static_cast<int>(s.relMatters.size()) && s.relMatters[click]; }
 
@@ -848,9 +859,11 @@ namespace {
         auto& c = s.clicks[click];
         // a trial follows the recording only until its checkpoint frame / the earliest press it tries; from
         // there on the physics run free, so the shifted input really decides whether the player survives.
-        // (A trial that starts at a checkpoint never follows it at all, see update().)
+        // (A trial that starts at a checkpoint never follows it at all, see update().) Clicks where that did not
+        // repeat the recording (cpOk 5 / 4) follow it right up to the input being tested.
         s.fixUntil = s.macro[c.down].frame;
-        if (click < static_cast<int>(s.cpFrame.size())) s.fixUntil = std::min(s.fixUntil, s.cpFrame[click]);
+        if (click < static_cast<int>(s.cpFrame.size()) && !followsToInput(click))
+            s.fixUntil = std::min(s.fixUntil, s.cpFrame[click]);
         if (side == Control) {               // unchanged inputs from this click's checkpoint
             // long enough for both of the click's checks (press and release)
             s.checkFrame = std::max(c.checkFrame, c.relCheck);
@@ -949,7 +962,9 @@ namespace {
         // same check as the whole-frame search: until the next input that matters
         s.checkFrame = relOnly ? std::max(c.relCheck, lastTick + 1) : std::max(c.checkFrame, lastTick + 1);
         // from a checkpoint the physics run free; a full restart follows the recording until just before
-        s.fixUntil = s.cpOk[click] == 1 ? 0 : std::min(s.cpFrame[click], static_cast<int>(std::floor(tDown)) - 1);
+        int beforeInput = static_cast<int>(std::floor(tDown)) - 1;
+        s.fixUntil = s.cpOk[click] == 1 ? 0
+                   : followsToInput(click) ? beforeInput : std::min(s.cpFrame[click], beforeInput);
         s.convergeFrom = lastTick + 1;
         s.refining = true;
         return true;
@@ -1006,8 +1021,10 @@ namespace {
     // next frame died) and the click is counted from an exact checkpoint. Returns false if not measured.
     bool startRefine(int refSide) {
         auto& r = s.results[s.k];
-        // checkpoint (1) or verified full restart (2): both reproduce the recording
-        bool exact = s.k < static_cast<int>(s.cpOk.size()) && (s.cpOk[s.k] == 1 || s.cpOk[s.k] == 2);
+        // checkpoint (1), verified full restart (2) or one that follows the recording up to the click (5): they
+        // all reproduce the recording
+        bool exact = s.k < static_cast<int>(s.cpOk.size()) &&
+                     (s.cpOk[s.k] == 1 || s.cpOk[s.k] == 2 || s.cpOk[s.k] == 5);
         if (!Cfg::get().preciseCount || s.refineOff || !exact) return false;
         if (!s.sideDied) {
             fracOf(r, refSide) = 0.f;      // edge set by another input / the search limit: no decimals past it
@@ -1058,8 +1075,32 @@ namespace {
     //   3. otherwise the edge lies inside the frame: binary search to 1/4096 frame (kRefineSteps runs)
     // Many edges are whole frames (a click the game keeps for later - a cube in the air - acts at the start of
     // the tick, like in CBF): those took 12 runs each before, now 1 or 2.
-    void refineResult(bool ok) {
+    //
+    // Check (v1.10.18): the two ends lie right next to whole-frame runs whose result is already known, so they
+    // must agree with them:
+    //   far end  = next to the whole step that DIED: it must die too - except on the late side when the player
+    //              buffers the input (then it acts at the start of the tick = the last whole step that worked)
+    //   near end = next to the last whole step that WORKED: it must work too - except on the early side when the
+    //              player buffers (then it acts at the start of the tick before = the step that died)
+    // Before, a decimal run that disagreed was simply believed: when the game did not really split the tick (it
+    // acted a whole tick early / late, or at the middle), every click got the same made-up decimals (1.50f for
+    // everything). Now such an edge stays whole frames, and after 5 of them decimals are off for that count.
+    void refineAbort();
+    void refineInconsistent(bool ok) {
+        bool early = s.dir == RefDownEarly || s.dir == RefRelEarly;
+        log::warn("[counter] click {} {} {} edge: the decimal run {} although the whole-frame run next to it {} - "
+                  "the game did not split the tick as asked, this edge stays whole frames", s.k + 1,
+                  s.dir <= RefDownLate ? "press" : "release", early ? "early" : "late", ok ? "survived" : "died",
+                  ok ? "died" : "survived");
+        if (s.k < static_cast<int>(s.notes.size()))
+            s.notes[s.k] += std::string(s.notes[s.k].empty() ? "" : ", ") + "decimals did not match";
+        refineAbort();
+    }
+    // ran = false: the step could not be tried at all (it would cross another input) - counts as died, no check
+    void refineResult(bool ok, bool ran = true) {
+        bool early = s.dir == RefDownEarly || s.dir == RefRelEarly;
         if (s.refPhase == 0) {
+            if (ran && ok && (early || s.splitMoving)) { refineInconsistent(ok); return; }
             if (ok) { finishEdge(1.f - kEdgeEps * 0.5f); return; }
             s.refHi = 1.f - kEdgeEps;
             s.refPhase = 1;
@@ -1067,6 +1108,7 @@ namespace {
             return;
         }
         if (s.refPhase == 1) {
+            if (ran && !ok && (!early || s.splitMoving)) { refineInconsistent(ok); return; }
             if (!ok) { finishEdge(kEdgeEps * 0.5f); return; }
             s.refLo = kEdgeEps;
             s.refPhase = 2;
@@ -1153,7 +1195,7 @@ namespace {
         while (s.k < s.limit) {
             if (makeTrial(s.k, s.off, s.dir)) { s.needReset = true; return; }
             // a decimal step that would cross another input: the edge is before it
-            if (isRefine(s.dir)) { refineResult(false); continue; }
+            if (isRefine(s.dir)) { refineResult(false, false); continue; }
             // impossible shift (would cross another input) counts as the end of that side
             if (s.dir != Control && s.k < static_cast<int>(s.notes.size())) {
                 s.notes[s.k] += std::string(s.notes[s.k].empty() ? "" : ", ") + (s.dir <= DownLate ? "" : "rel") +
@@ -1216,9 +1258,12 @@ namespace {
                     st = 1;
                     s.bestShift = calibShift();
                     s.notes[s.k] = "checkpoint";
-                } else {
+                } else if (st == 0) {
                     st = 2;
                     s.notes[s.k] = "restart";
+                } else {
+                    // (st 5) the run follows the recording up to the click: from there it is exact
+                    s.notes[s.k] = "restart, following the recording up to the click";
                 }
                 s.dir = DownEarly;
                 s.off = -s.unit;
@@ -1230,39 +1275,35 @@ namespace {
                 st = 0;
                 ++s.fallbacks;
                 s.notes[s.k] = "checkpoint failed" + died;
+            } else if (st == 0) {
+                // A full restart that runs free from the checkpoint frame does not repeat the recording either
+                // (a replay recorded in practice mode, a tiny drift...). Once more, following the recording tick by
+                // tick right up to the click - like the replay bot plays it. Only the click itself runs free.
+                st = 5;
+                s.notes[s.k] += ", restart failed" + died;
             } else {
-                // Even a full restart does not reproduce the recording here. Before, this click was skipped ("?").
-                // Now it is still counted: the unchanged run lives until frame d, so a moved input "works" if its
-                // run lives at least as long (same check, ending at d instead of the next input). Only a run that
-                // already dies before the click itself can measure nothing and is skipped.
+                // Not even that repeats the recording. Before, the click was skipped ("NOT REPRODUCIBLE") - now
+                // it is ALWAYS counted: the unchanged run lives until frame d, so a moved input "works" if its run
+                // lives at least as long (shown with "~").
                 auto& c = s.clicks[s.k];
                 int press = s.macro[c.down].frame;
-                int d = s.lastDeathFrame;
-                if (d > press + 1) {
-                    st = 4;
-                    ++s.approx;
-                    c.nextPress = std::min(c.nextPress, d);     // no input is moved past that point
-                    c.checkFrame = std::min(c.checkFrame, d);
-                    c.relCheck = std::min(c.relCheck, d);
-                    // (a release at or past the end of the unchanged run cannot be measured: see finishPress)
-                    s.notes[s.k] = "restart, until the unchanged run ends" + died;
-                    s.dir = DownEarly;
-                    s.off = -s.unit;
-                    s.sideDied = false;
-                } else {
-                    st = 3;
-                    ++s.broken;
-                    s.notes[s.k] = "NOT REPRODUCIBLE" + died;
-                    s.results[s.k].counted = false;
-                    s.results[s.k].relCounted = false;
-                    advanceClick();
-                }
+                int d = std::max(s.lastDeathFrame, press + 1);
+                st = 4;
+                ++s.approx;
+                c.nextPress = std::min(c.nextPress, std::max(d, press + 1));    // no input is moved past that point
+                c.checkFrame = std::min(c.checkFrame, d);
+                c.relCheck = std::min(c.relCheck, d);
+                // (a release at or past the end of the unchanged run cannot be measured: see finishPress)
+                s.notes[s.k] += ", counted until the unchanged run ends" + died;
+                s.dir = DownEarly;
+                s.off = -s.unit;
+                s.sideDied = false;
             }
             s.lastTrial = "check " + std::string(ok ? "ok" : "FAILED" + died);
             log::info("[counter] click {} control run ({}): {}", kk + 1,
                       st == 1 ? "checkpoint" : st == 2 ? "restart" : st == 0 ? "checkpoint failed -> restart"
-                      : st == 3 ? "not reproducible" : st == 4 ? "restart, until the unchanged run ends"
-                      : "checkpoint, next offset", s.lastTrial);
+                      : st == 5 ? "restart failed -> following the recording up to the click"
+                      : st == 4 ? "counted until the unchanged run ends" : "checkpoint, next offset", s.lastTrial);
         } else if (isRefine(s.dir)) {
             // decimal step: the input refMid frames past the whole-frame edge (between two frames)
             bool early = s.dir == RefDownEarly || s.dir == RefRelEarly;
@@ -1536,6 +1577,10 @@ bool onDeath(PlayLayer* pl, GameObject* obj) {
                       obj ? obj->m_objectID : -1, s.stepFrame);
         return true;
     }
+    // A trial is still being put on the recorded path tick by tick (before the input it tests): a hit there is
+    // where the recording itself went (a practice respawn seam), not something the moved input did - keep going.
+    // Before, such runs died there, so every moved input "died" (window 1) or the click was skipped.
+    if (s.phase == Phase::Trial && fixedNow(s.stepFrame)) return true;
     if (!s.trialDead) {
         // The death belongs to the physics step that was just processed (stepFrame). The game's frame counter
         // has already moved on by then: before, the death was stamped one frame too late, so "survive until the
@@ -1636,6 +1681,12 @@ void cbfSplitDone() {
     }
     ++s.splitIdx;
     s.lastXFrame = -1;
+}
+
+// the split tick of the run's first moved input: did its player move in parts (true) or buffer the input (false)?
+// (see refineResult: what the two ends of an edge must give)
+void noteSplitMoving(bool moving) {
+    if (s.splitIdx == 0) s.splitMoving = moving;
 }
 
 // in the middle of the split tick: the moved input happens now
@@ -1769,6 +1820,7 @@ void onReset(PlayLayer* pl) {
         // a new run of the trial: its splits start over, the unshifted run is recorded from here
         s.splitIdx = 0;
         s.splitBroken = false;
+        s.splitMoving = true;
         s.lastXFrame = -1;
         s.convergeRun = 0;
         if (s.phase == Phase::Trial && s.dir == Control) {
@@ -2028,7 +2080,8 @@ std::string countingText() {
     std::string how;
     if (s.k < static_cast<int>(s.cpOk.size())) {
         int st = s.cpOk[s.k];
-        how = st == 1 ? "checkpoint" : st == -1 ? "checking" : st == 4 ? "restart, to run end" : "restart";
+        how = st == 1 ? "checkpoint" : st == -1 ? "checking" : st == 4 ? "restart, to run end"
+            : st == 5 ? "restart, on the recording" : "restart";
         if (s.refining) how += ", decimals";
     }
     return "Counting.. " + std::to_string(s.k) + "/" + std::to_string(n) + "  (" + how + ")\nETA " + e +
@@ -2086,7 +2139,7 @@ std::string infoText() {
         if (!r.counted && note.empty()) continue;
         o << "#" << (i + 1) << "  frame " << r.frame;
         // decimal window, and the exact click rate needed for it (TPS / window)
-        float tpsNow = Cfg::get().currentTps();
+        float tpsNow = Cfg::get().windowTps();     // the replay's TPS (its windows are in its ticks)
         // window with 3 decimals, how far early / late (decimals), its length in ms and the Hz that always hits it
         auto dec = [tpsNow](float v, int early, float ef, int late, float lf) {
             if (v <= 0.001f) return std::string();

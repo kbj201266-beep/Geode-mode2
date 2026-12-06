@@ -69,11 +69,16 @@ struct Cfg {
 
     // ticks per second the game runs at right now (240 unless Physical TPS is on)
     float currentTps() const { return tpsBypass ? tps : 240.f; }
+    // Not saved: the TPS the loaded replay was recorded / counted at (set by the counter, 0 = none). Its windows
+    // are lengths in ITS ticks. Before, they were turned into frames with the game's TPS of the moment - after a
+    // count your own Physical TPS comes back, and every window then showed a wrong number.
+    float countTps = 0.f;
+    float windowTps() const { return countTps >= 1.f ? countTps : currentTps(); }
     // the TPS the frames of a window are counted at ("Frames counted at", 0 = 240). Before, 0 meant the game's
     // TPS, so at 480 TPS every window showed twice the number; now a window is the same number at any TPS.
     float frameBase() const { return frameTps > 0 ? static_cast<float>(frameTps) : 240.f; }
-    // a length in game ticks as frames at frameBase()
-    float toFrames(float ticks) const { return ticks * frameBase() / currentTps(); }
+    // a length in the replay's ticks as frames at frameBase()
+    float toFrames(float ticks) const { return ticks * frameBase() / windowTps(); }
 
     // The band of a window (index into bands, -1 = no band fits). A window without decimals (whole frames only:
     // W frames work) counts as W - 0.5: 1 -> "0-1", 2 -> "1-2" ...

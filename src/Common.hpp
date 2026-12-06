@@ -266,6 +266,7 @@ namespace counter {
     bool takeCbfSplit(CbfSplit& out);    // player 1's update of that tick: true once
     void cbfSplitDone();                 // after the split tick
     void splitInject(GJBaseGameLayer* l);
+    void noteSplitMoving(bool moving);   // the split tick: the input's player moved in parts (else it buffered)
     void splitDone(GJBaseGameLayer* l, StepPlan const& p, int stepsA, int stepsB, float xA0, float xA1);
     double tickSeconds();        // length of one tick at the counting TPS
     void refineUnsupported(double scale);   // exact-length steps do not run: decimals off for this count

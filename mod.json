@@ -7,7 +7,7 @@
     },
     "id": "kbjgd.gd-toolkit",
     "name": "GD Toolkit",
-    "version": "v1.10.19",
+    "version": "v2.0.0",
     "developer": "KBJGD",
     "description": "Hitboxes, noclip, pathfinder, a path-finding bot, layout mode, practice music sync, speedhack, physical TPS and a window frame counter.",
     "tags": ["gameplay", "utility"],

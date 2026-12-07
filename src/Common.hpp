@@ -277,6 +277,7 @@ namespace counter {
 
     // Pathfinder v2 (Bot.cpp) works in the same ticks as recording / playback
     void learn(GJBaseGameLayer* l);   // once per physics step: keeps tickOf() right (also while the bot searches)
+    double progStep();                // GD's progress counter per tick, as measured (2 at 240 TPS)
     // one tick of a found way: where player 1 / player 2 were at the start of the tick
     struct BotTick {
         float x[2] = {0.f, 0.f}, y[2] = {0.f, 0.f}, rot[2] = {0.f, 0.f};
@@ -299,6 +300,7 @@ namespace bot {
     bool injecting();            // the bot is pressing right now (not you)
     bool holdAttempts();         // its tries and its restart are not your attempts
     bool restartPending();       // the level restarts on the next frame (after Stop)
+    void onUpdateStart();                        // a game update of the search burst starts now (its first tick)
     void beforeStep(GJBaseGameLayer*);           // once per physics step while searching
     void onReset(PlayLayer*);                    // after every level reset / checkpoint load
     bool onDeath(PlayLayer*, GameObject*);       // true = the death is the bot's (swallowed)

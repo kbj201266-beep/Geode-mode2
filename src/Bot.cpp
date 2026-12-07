@@ -1,31 +1,41 @@
 // Pathfinder v2: a bot that plays the level by itself until it finds a way to the end. (The old Pathfinder - the
 // green / red preview lines - stays as it is, see Path.cpp.)
 //
-// How it searches (rewritten in v1.10.16 - before, it tried the EARLIEST press first, so every obstacle cost
-// hundreds of tries that all held too early, and it mostly just died at the same spot):
+// How it searches:
 //  - A way is a list of switches of player 1's button: press at tick a, let go at tick b, press at c ...
 //  - It lets the level run. Where a try dies, the fix is almost always right before the death, so it tries the
 //    switch from the tick of the death BACKWARDS (the latest first): a press where it was not holding, a release
-//    where it was. When every switch after a piece of the way loses, the switch before it was wrong: it goes
-//    back to that one and tries its next tick (a depth-first search).
+//    where it was.
+//  - Forward first (v2.0.0): a switch that does not get further than the try before it (it dies before that
+//    one's death) is put aside, and the next tick of the same switch is tried first. Only a switch that gets
+//    further is followed up right away. Before, every switch was followed up at once with all of its own
+//    switches - in a wave thousands of tries around one spot, it looked stuck.
+//  - Back when it can't go forward (v2.0.0): when no switch after a piece of the way gets further, the switch
+//    before that piece tries its next tick first ("come back and find another way"). After 250 tries without
+//    getting a block further it goes back at least 3 blocks before the spot, every time in a row twice as far.
+//    Nothing is thrown away: what was put aside is tried afterwards (the one that got furthest first), and
+//    only when every way on from a piece loses is that piece given up (a depth-first search, in a better order).
+//  - Flying (ship, wave, UFO, swing), v1.10.19: when going down after a release dies and going up there (the
+//    latest press) dies at the same spot too - a saw above, a spike below - the release before was too late. It
+//    lets go 1 tick earlier at once, then 2, 3 ... until the player gets past that spot.
 //  - Only ticks where a switch can change anything are tried: a cube jumps only on the ground or on an orb, a
 //    release only matters for the ship / wave / robot / dash orbs / on the ground... In the air one tick right
 //    before the landing stands for all the others. Ticks where something happens (a pad, a portal, landing,
 //    taking off) are always tried. If that finds nothing at all, it starts over trying every tick.
-//  - Flying (ship, wave, UFO, swing), v1.10.19: when going down after a release dies and going up there (the
-//    latest press) dies at the same spot too - a saw above, a spike below - the release before was too late. It
-//    lets go 1 tick earlier at once, then 2, 3 ... until the player gets past that spot. Before, it first tried
-//    every other press after the late release with all their switches (thousands of tries, it seemed to only go
-//    up and never back off). Nothing is thrown away: the pieces put aside are tried afterwards like before, if
-//    letting go earlier does not get past. (Trying every tick, the last pass, works exactly as before.)
 //  - Above 240 TPS every (TPS / 240)-th tick is tried first, the ticks between them afterwards.
 //  - It remembers every state a try went through (tick, button, position, speed, y speed, mode, gravity,
 //    size...). A try that reaches one of them stops right there - from there it would only repeat what another
 //    try already does. Most tries are only a few ticks long that way.
 //  - Every try is played by the real game - every block, slope, orb, pad, portal, trigger and moving object -
 //    from a practice checkpoint it saved on the way there (only while the button is up), so a try never starts
-//    the level over. The first ticks after a checkpoint load are compared with the recorded run; a checkpoint
-//    that does not repeat it is thrown away.
+//    the level over. v2.0.0: a checkpoint is only taken on the first tick of one of the game's updates (at 240
+//    TPS the game runs 4 ticks per update and does part of its work once per update; a load always starts a
+//    new update). Before, checkpoints from the middle of an update were loaded at the start of one, the try
+//    went a little differently, and 4 of 5 checkpoints were thrown away - the tries fell back to earlier ones,
+//    at last to the level start, and replayed the whole way again and again: "stuck", "not moving".
+//  - The way to the switch being tried is compared tick by tick with the recorded one. If it goes differently,
+//    nothing is thrown away any more (v2.0.0): the game is right - the recorded way is replaced from there, and
+//    if the way dies there now, it is cut where it died and the search goes on from that spot.
 //  - Found: "hold as early, let go as late as you can" (like the window counter): every press is moved earlier
 //    and every release later (1, 2, 4, 8 ... ticks, then halving) as long as the way stays the same after it
 //    (the same state a little later, or the end of the level). Then the whole way is played once from the start.
@@ -59,6 +69,12 @@ namespace {
     constexpr float kSameSpotX = 45.f;
     constexpr uint32_t kFlyMask = 0x4Bu;      // flagsOf bits of player 1: ship, UFO, wave, swing
     constexpr float kNoSpot = -1e9f;
+    // forward first: a switch "got further" when its try died at least this much (units) after the one before
+    constexpr float kGainX = 3.f;
+    // back further: this many tries without getting a block further = stuck. It goes back kJumpBase units (3
+    // blocks) before the spot, every time in a row twice as far.
+    constexpr int kStuckTries = 250;
+    constexpr float kJumpBase = 90.f;
 
     enum class Phase { Search, Canon, Verify };
     enum class End { None, Dead, Covered, Done, Converged, Bad, TooLong };
@@ -80,6 +96,7 @@ namespace {
         PState p1, p2;                        // everything of the players the game's checkpoint forgets
         int owner = 0;                        // search: the segment whose run took it; -1 = on the found way
         bool checked = false;                 // a load from it repeated the recorded run
+        int run = 0;                          // the try that took it
     };
 
     // One piece of the way: from the tick of its switch on, the button is held (or not)
@@ -91,10 +108,12 @@ namespace {
         size_t next = 0;
         std::vector<TickRec> rec;             // ticks start .. end of its own run
         int kids = 0;                         // switches after it that were run
-        // back-off (see backOff): the spot the pieces after this one must get past (kNoSpot = none running), and
-        // the pieces after it that were put aside meanwhile - tried once its own switches are used up
+        // back-off (see backOff): the spot the pieces after this one must get past (kNoSpot = none running)
         float backX = kNoSpot;
-        std::vector<Seg> later;
+        // pieces of the way after this one that were put aside (forward first, back-off, back further): each is
+        // one segment or several in a row. They are tried once its own switches are used up (see pickNext).
+        std::vector<std::vector<Seg>> later;
+        bool deadEnd = false;                 // it was put aside as a dead end once (see pickNext)
     };
 
     // ticks of one canon / verify run
@@ -206,6 +225,18 @@ namespace {
         int check = 0;                        // after a checkpoint load: 0 = exact compare, 1 = rounded, 2 = none
         int runs = 0, badCps = 0, goodCps = 0, badTotal = 0, lost = 0, covered = 0;
         int backoffs = 0;                     // releases moved earlier by the back-off (see backOff)
+        // ---- v2.0.0 ----
+        double step0 = 2.0;                   // GD's progress counter per tick, fixed for the whole search
+        bool groupStart = false;              // the next game step is the first of one of the game's updates
+        bool atGroup = false;                 // the tick running now is the first of an update
+        bool cpAnywhere = false;              // the updates never start on a tick of ours: checkpoints anywhere
+        int acts = 0, groupActs = 0, runActs = 0;
+        bool anchored = false;                // this try went differently on the way: it is the recorded way now
+        int nextCpPre = INT_MAX;              // next checkpoint on the way to the switch being tried
+        int reanchors = 0, cuts = 0, deferred = 0, deadEnds = 0, jumps = 0;
+        float markX = 0.f;                    // furthest point since the last jump back / cut
+        int sinceBest = 0;                    // tries since then without getting a block further
+        float bestMark = 0.f, jumpDist = kJumpBase;
         float bestX = 0.f;
         Clock::time_point t0, rateT, logT;
         int rateRuns = 0;
@@ -220,6 +251,13 @@ namespace {
     } g;
 
     float since(Clock::time_point t) { return std::chrono::duration<float>(Clock::now() - t).count(); }
+
+    // The game's tick right now: GD's progress counter / its step per tick. The step is taken once when the search
+    // starts - the step the counter learns could change while the bot loads checkpoints all the time, and every
+    // tick number after it would jump.
+    int tickNow(GJBaseGameLayer* l) {
+        return static_cast<int>(std::floor(static_cast<double>(l->m_gameState.m_currentProgress) / g.step0 + 0.5));
+    }
 
     // ---------- state fingerprint ----------
     uint64_t smix(uint64_t x) {
@@ -390,6 +428,7 @@ namespace {
         c.tick = f;
         c.obj = cp;
         c.owner = owner;
+        c.run = g.runs;
         savePlayer(pl->m_player1, c.p1);
         savePlayer(dual ? pl->m_player2 : nullptr, c.p2);
         g.cps.push_back(std::move(c));
@@ -458,7 +497,12 @@ namespace {
         g.runOver = false;
         g.endKind = End::None;
         g.runEnd = 0;
-        g.validateLeft = (g.check < 2 && cp >= 0 && !g.cps[cp].checked) ? kValidate : 0;
+        // moving a switch: the first ticks after a load are compared with the found way. The search compares the
+        // whole way to its switch (see prefixTick).
+        g.validateLeft = (g.phase != Phase::Search && g.check < 2 && cp >= 0 && !g.cps[cp].checked) ? kValidate : 0;
+        g.anchored = false;
+        g.nextCpPre = g.loadTick + g.cpEvery;
+        g.runActs = 0;
         g.stallX = -1e9f;
         g.stallTick = g.loadTick;
         g.runX = 0.f;
@@ -484,10 +528,16 @@ namespace {
         g.expectReset = false;
         // GD's short pause after a respawn runs no physics at all - skipped, it only cost time
         pl->m_resumeTimer = 0;
+        // the first update after the load runs exactly its ticks (nothing left over from the last try), and it
+        // starts on the checkpoint's tick - the checkpoint was taken on the first tick of an update too
+        pl->m_extraDelta = 0.0;
+        g.groupStart = false;
     }
 
-    // the checkpoint of this try did not repeat the recorded run: it is thrown away, the try runs again from an
-    // earlier one. If that happens all the time, the runs are compared rounded, at last not at all.
+    // Moving a switch of the found way: the checkpoint of this try did not repeat the found way - it is thrown
+    // away, the try runs again from an earlier one. If that happens all the time, the runs are compared rounded
+    // (never "not at all" any more: v1.10.17 did that, and then the tries were garbage). The search itself does
+    // not throw checkpoints away any more (see reanchor).
     void badCheckpoint() {
         ++g.badCps;
         ++g.badTotal;
@@ -496,10 +546,10 @@ namespace {
             g.cps.erase(g.cps.begin() + g.loadCp);
         }
         g.loadCp = -1;
-        if (g.check < 2 && g.badCps >= 30 && g.goodCps * 4 < g.badCps) {
+        if (g.check < 1 && g.badCps >= 30 && g.goodCps * 4 < g.badCps) {
             ++g.check;
-            log::info("[bot] checkpoints rarely repeat the run exactly ({} of {}) - {}", g.goodCps,
-                      g.goodCps + g.badCps, g.check == 1 ? "compared rounded now" : "not compared any more");
+            log::info("[bot] checkpoints rarely repeat the found way exactly ({} of {}) - compared rounded now",
+                      g.goodCps, g.goodCps + g.badCps);
             g.badCps = g.goodCps = 0;
         }
         g.needLoad = true;
@@ -514,6 +564,57 @@ namespace {
             return false;
         }
         return f - g.stallTick > g.tps * 10;
+    }
+
+    // checkpoints only on the first tick of one of the game's updates (see the top of the file) - unless the
+    // game's updates never start on a tick of ours (then on any tick, like before)
+    bool cpTickOk() { return g.atGroup || g.cpAnywhere; }
+
+    // The way to the switch being tried went differently from the recorded one at tick f: the checkpoint it was
+    // loaded from (or the level start) does not repeat the run that recorded it. Before, that checkpoint was
+    // thrown away and the try started again from an earlier one - again and again, at last from the level start,
+    // with the whole way played again every time. Now the game is right: from f on this try IS the recorded way.
+    // The checkpoints after the one it started from were taken on the old way and go (this try takes new ones).
+    void reanchor(int f) {
+        g.anchored = true;
+        ++g.reanchors;
+        int from = g.loadTick, run = g.runs;
+        dropCpsIf([&](Cp const& c) { return c.tick > from && c.run != run; });
+        g.loadCp = -1;                  // (the indices moved; the search does not need it any more)
+        g.nextCpPre = std::min(g.nextCpPre, f);
+        ++g.serial;
+    }
+
+    // Search: a tick on the way to the switch being tried, compared with the recorded way. After the first
+    // difference the try's own ticks are the recorded way (see reanchor). Checkpoints are taken on the way too
+    // (where there are none - the latest one before the switch is the one it was loaded from).
+    void prefixTick(PlayLayer* pl, int f, bool dual) {
+        while (g.segIdx + 1 < static_cast<int>(g.path.size()) && g.path[static_cast<size_t>(g.segIdx + 1)].start <= f)
+            ++g.segIdx;
+        if (g.segIdx < 0 || g.segIdx >= static_cast<int>(g.path.size())) return;
+        Seg& seg = g.path[static_cast<size_t>(g.segIdx)];
+        int i = f - seg.start;
+        if (i < 0) return;
+        TickRec r = makeRec(pl, dual);
+        if (stalled(r.p[0].x, f)) {      // (never on a way that was played before - but never stuck either)
+            endRun(End::Dead, f);
+            return;
+        }
+        size_t k = static_cast<size_t>(i);
+        if (!g.anchored) {
+            bool same = k < seg.rec.size() && (g.fullMode ? seg.rec[k].sig == r.sig : seg.rec[k].qsig == r.qsig);
+            if (!same) reanchor(f);
+        }
+        if (g.anchored) {
+            while (seg.rec.size() < k) seg.rec.push_back(seg.rec.empty() ? r : seg.rec.back());
+            if (k < seg.rec.size()) seg.rec[k] = r;
+            else seg.rec.push_back(r);
+            if (k > 0) markEvent(seg.rec[k - 1], seg.rec[k]);
+        }
+        if (f >= g.nextCpPre && !g.held && cpTickOk()) {
+            g.nextCpPre = f + g.cpEvery;
+            takeCp(pl, f, g.segIdx, dual);
+        }
     }
 
     // ---------- search ----------
@@ -539,6 +640,32 @@ namespace {
             else fine.push_back(t);
         }
         s.cands.insert(s.cands.end(), fine.begin(), fine.end());
+    }
+
+    float deathX(Seg const& s) { return s.rec.empty() ? 0.f : s.rec.back().p[0].x; }
+    float startX(Seg const& s) { return s.rec.empty() ? 0.f : s.rec.front().p[0].x; }
+    // how far a piece that was put aside got: the furthest end of its segments
+    float pieceX(std::vector<Seg> const& p) {
+        float x = kNoSpot;
+        for (auto const& s : p) x = std::max(x, deathX(s));
+        return x;
+    }
+    float bestLaterX(Seg const& s) {
+        float x = kNoSpot;
+        for (auto const& p : s.later) x = std::max(x, pieceX(p));
+        return x;
+    }
+    // the newest segment is put aside at the one before it, with everything it still has to try (its
+    // checkpoints go: a later try from there starts at an earlier one and takes new ones on the way)
+    void putAsideTop() {
+        int d = static_cast<int>(g.path.size()) - 1;
+        if (d < 1) return;
+        dropCpsFrom(d);
+        std::vector<Seg> piece;
+        piece.push_back(std::move(g.path.back()));
+        g.path.pop_back();
+        g.path.back().later.push_back(std::move(piece));
+        ++g.serial;
     }
 
     // every way on from the newest segment loses: it is dropped (its states are already remembered)
@@ -567,20 +694,35 @@ namespace {
                 ++g.serial;
                 return;
             }
-            // its own switches are used up: the pieces the back-off put aside come back now (the one that got
-            // furthest first) and go on where they stopped - before, they would have been tried right away
+            // its own switches are used up
             if (!top.later.empty()) {
-                size_t pick = 0;
-                for (size_t j = 1; j < top.later.size(); ++j) {
-                    auto const& a = top.later[j].rec;
-                    auto const& b = top.later[pick].rec;
-                    if (!a.empty() && (b.empty() || a.back().p[0].x > b.back().p[0].x)) pick = j;
+                // A dead end: nothing after it got further than itself. The switch before it tries its next tick
+                // first ("can't go forward: go back and find another way"); it comes back afterwards, and then the
+                // pieces it put aside are tried.
+                size_t n = g.path.size();
+                if (!top.deadEnd && n >= 2 && bestLaterX(top) <= deathX(top) + kGainX &&
+                    g.path[n - 2].next < g.path[n - 2].cands.size()) {
+                    top.deadEnd = true;
+                    ++g.deadEnds;
+                    putAsideTop();                      // (top is not used after this)
+                    continue;
                 }
-                Seg back = std::move(top.later[pick]);
+                // the pieces put aside come back now (the one that got furthest first) and go on where they
+                // stopped
+                size_t pick = 0;
+                for (size_t j = 1; j < top.later.size(); ++j)
+                    if (pieceX(top.later[j]) > pieceX(top.later[pick])) pick = j;
+                std::vector<Seg> piece = std::move(top.later[pick]);
                 top.later.erase(top.later.begin() + static_cast<std::ptrdiff_t>(pick));
                 top.backX = kNoSpot;
-                g.path.push_back(std::move(back));     // (top is not used after this)
+                if (piece.empty()) continue;
+                bool notRun = piece.back().end < 0;
+                for (auto& s : piece) g.path.push_back(std::move(s));     // (top is not used after this)
                 ++g.serial;
+                if (notRun) {                           // (never: pieces are put aside after their run)
+                    g.needLoad = true;
+                    return;
+                }
                 continue;
             }
             failTop();
@@ -601,7 +743,88 @@ namespace {
                    true);
     }
 
-    float deathX(Seg const& s) { return s.rec.empty() ? 0.f : s.rec.back().p[0].x; }
+    // The way to the switch being tried died at tick e: the way there went differently from the recorded one (a
+    // checkpoint that does not repeat its run, see reanchor). The piece of the way it died in ends there now, the
+    // pieces after it are gone, and that piece's switches are tried again (states tried before are skipped).
+    // Before, the checkpoint was thrown away and the try loaded an earlier one, again and again - at last from the
+    // level start - or, from the level start, the switch was simply given up.
+    void truncateAt(int e) {
+        int d = static_cast<int>(g.path.size()) - 1;
+        if (d < 1) {                    // (never: nothing comes before the first piece)
+            g.needLoad = true;
+            return;
+        }
+        int j = 0;
+        while (j < d && g.path[static_cast<size_t>(j + 1)].start <= e) ++j;
+        if (!g.anchored) reanchor(e);   // (the old way's checkpoints after the load go)
+        ++g.cuts;
+        dropCpsFrom(j + 1);
+        while (static_cast<int>(g.path.size()) > j + 1) g.path.pop_back();
+        Seg& s = g.path.back();
+        s.end = e;
+        size_t len = static_cast<size_t>(std::max(1, e - s.start + 1));
+        if (s.rec.size() > len) s.rec.resize(len);
+        // pieces put aside after the death can not happen any more
+        s.later.erase(std::remove_if(s.later.begin(), s.later.end(),
+                                     [&](std::vector<Seg> const& p) { return p.empty() || p.front().start > e; }),
+                      s.later.end());
+        s.backX = kNoSpot;
+        s.kids = 0;
+        s.deadEnd = false;
+        for (size_t i = 0; i < s.rec.size(); ++i) {
+            int t = s.start + static_cast<int>(i);
+            bool prev = (i == 0 && j > 0) ? !s.held : s.held;
+            g.seen.add(key(t, prev, s.held, s.rec[i]));
+        }
+        buildCands(s);
+        g.markX = 0.f;                  // (the search starts again from a spot further back: not "stuck")
+        g.sinceBest = 0;
+        ++g.serial;
+        pickNext();
+    }
+
+    // Back further (see the top of the file): kStuckTries tries without getting a block further. The newest pieces
+    // of the way - from the latest switch at least jumpDist before the spot on - are put aside at the piece before
+    // them (they come back later, see pickNext), and that piece tries its next tick. Every jump in a row without a
+    // new best goes twice as far back. Returns true if it went back (the next try is already picked).
+    bool jumpBack() {
+        int d = static_cast<int>(g.path.size()) - 1;
+        g.sinceBest = 0;                // (nothing to go back to: look again after the next tries)
+        if (d < 1) return false;
+        float spot = deathX(g.path[static_cast<size_t>(d)]);
+        for (int k = d - 1; k >= 0; --k) {
+            float sx = startX(g.path[static_cast<size_t>(k + 1)]);
+            if (sx > spot - g.jumpDist) continue;
+            Seg const& s = g.path[static_cast<size_t>(k)];
+            if (s.next >= s.cands.size()) continue;        // nothing left to try there
+            std::vector<Seg> piece;
+            for (int i = k + 1; i <= d; ++i) piece.push_back(std::move(g.path[static_cast<size_t>(i)]));
+            dropCpsFrom(k + 1);
+            while (static_cast<int>(g.path.size()) > k + 1) g.path.pop_back();
+            g.path.back().later.push_back(std::move(piece));
+            ++g.jumps;
+            log::info("[bot] no block further in {} tries - going back {:.1f} blocks to try another way",
+                      kStuckTries, (spot - sx) / 30.f);
+            g.jumpDist = std::min(g.jumpDist * 2.f, 1e7f);
+            g.markX = 0.f;
+            ++g.serial;
+            pickNext();
+            return true;
+        }
+        return false;
+    }
+
+    // Forward first (see the top of the file): the newest piece did not get further than the piece before it. It
+    // is put aside there (with everything it still has to try), and the piece before it tries its next tick.
+    void deferIfNoGain() {
+        int d = static_cast<int>(g.path.size()) - 1;
+        if (d < 1) return;
+        Seg const& top = g.path[static_cast<size_t>(d)];
+        if (top.next >= top.cands.size()) return;          // nothing to try after it anyway
+        if (deathX(top) > deathX(g.path[static_cast<size_t>(d - 1)]) + kGainX) return;   // it got further: go on
+        ++g.deferred;
+        putAsideTop();
+    }
 
     // Back-off for flying (v1.10.19, see the top of the file). Called when the run of the newest segment ended.
     //   rel  = a piece that starts with a release (going down), its parent `up` held the button
@@ -643,12 +866,7 @@ namespace {
         if (!running) up.backX = spot;
         ++g.backoffs;
         failTop();                                   // the press: dead at the spot
-        // `rel` is put aside (its checkpoints go, a later try from there starts at an earlier one)
-        dropCpsFrom(static_cast<int>(g.path.size()) - 1);
-        Seg aside = std::move(g.path.back());
-        g.path.pop_back();
-        g.path.back().later.push_back(std::move(aside));
-        ++g.serial;
+        putAsideTop();                               // `rel`, with everything it still has to try
         pickNext();                                  // `up`'s next tick: the release 1 tick earlier
         return true;
     }
@@ -704,18 +922,22 @@ namespace {
             found();
             return;
         }
+        // stuck? (no block further than the furthest point since the last jump back / cut)
+        if (g.runX > g.markX + 30.f) {
+            g.markX = g.runX;
+            g.sinceBest = 0;
+        } else {
+            ++g.sinceBest;
+        }
+        if (g.bestX > g.bestMark + 30.f) {          // a new best: the next jump back is a short one again
+            g.bestMark = g.bestX;
+            g.jumpDist = kJumpBase;
+        }
         int d = static_cast<int>(g.path.size()) - 1;
-        auto& top = g.path[d];
+        auto& top = g.path[static_cast<size_t>(d)];
         if (e < top.start) {
-            // died on the way to its own switch: the way there did not repeat (checkpoint drift)
-            if (g.loadCp >= 0) {
-                badCheckpoint();
-                return;
-            }
-            // even from the level start: this switch can not be tried - it counts as lost
-            ++g.lost;
-            failTop();
-            pickNext();
+            // died on the way to its own switch: the way there went differently - it is cut where it died
+            truncateAt(e);
             return;
         }
         top.end = e;
@@ -730,6 +952,8 @@ namespace {
         buildCands(top);
         ++g.serial;
         if (backOff(d, kind, e)) return;
+        if (g.sinceBest >= kStuckTries && jumpBack()) return;
+        deferIfNoGain();
         pickNext();
     }
 
@@ -941,10 +1165,11 @@ namespace {
         if (since(g.logT) < 5.f) return;
         g.logT = Clock::now();
         if (g.phase == Phase::Search) {
-            log::info("[bot] {} tries ({:.0f}/s), now {:.0f}% best {:.0f}%, depth {}, {} checkpoints ({} bad), {} "
-                      "stopped early, {} let go earlier, {} states{}", g.runs, g.rate, pctOf(g.runX), pctOf(g.bestX),
-                      g.path.size(), g.cps.size(), g.badTotal, g.covered, g.backoffs, g.seen.used,
-                      g.fullMode ? ", every tick" : "");
+            log::info("[bot] {} tries ({:.0f}/s), now {:.0f}% best {:.0f}%, depth {}, {} checkpoints, {} stopped "
+                      "early, {} put aside, {} dead ends, {} back further, {} let go earlier, {} went differently "
+                      "({} cut), {} states{}", g.runs, g.rate, pctOf(g.runX), pctOf(g.bestX), g.path.size(),
+                      g.cps.size(), g.covered, g.deferred, g.deadEnds, g.jumps, g.backoffs, g.reanchors, g.cuts,
+                      g.seen.used, g.fullMode ? ", every tick" : "");
         } else if (g.phase == Phase::Canon) {
             log::info("[bot] moving switches: {} / {} ({} moved, {} tries)", g.canonK, g.fin.size(), g.cMoved, g.cRuns);
         }
@@ -991,8 +1216,9 @@ namespace {
                 endRun(End::Dead, f);
                 return false;
             }
-            // checkpoints along its run (before the input of this tick, only while the button is up)
-            if (f >= g.nextCpTick && !g.held) {
+            // checkpoints along its run (before the input of this tick, only while the button is up, only on the
+            // first tick of one of the game's updates)
+            if (f >= g.nextCpTick && !g.held && cpTickOk()) {
                 g.nextCpTick = f + g.cpEvery;
                 takeCp(pl, f, d, dual);
             }
@@ -1071,12 +1297,28 @@ std::string start() {
     g.bestX = g.runX = 0.f;
     g.rate = 0.f;
     g.rateRuns = 0;
+    // the tick numbers of this search: GD's progress counter per tick as the counter measured it while you played
+    // (2 at 240 TPS), fixed from now on (see tickNow)
+    {
+        double st = counter::progStep();
+        if (!std::isfinite(st) || st < 0.25) st = 2.0;
+        double whole = std::round(st);
+        if (whole >= 1.0 && std::fabs(st - whole) < 0.1) st = whole;
+        g.step0 = st;
+    }
+    g.groupStart = g.atGroup = g.cpAnywhere = g.anchored = false;
+    g.acts = g.groupActs = g.runActs = 0;
+    g.nextCpPre = INT_MAX;
+    g.reanchors = g.cuts = g.deferred = g.deadEnds = g.jumps = 0;
+    g.markX = g.bestMark = 0.f;
+    g.sinceBest = 0;
+    g.jumpDist = kJumpBase;
     g.restartAfter = false;
     g.needLoad = true;
     g.t0 = g.rateT = g.logT = Clock::now();
     g.msg = "Searching";
     ++g.serial;
-    log::info("[bot] search started at {} TPS", g.tps);
+    log::info("[bot] search started at {} TPS (progress step {:.3f})", g.tps, g.step0);
     return "Pathfinder v2 searching at " + std::to_string(g.tps) + " TPS - close the menu and resume";
 }
 
@@ -1098,7 +1340,7 @@ void onReset(PlayLayer* pl) {
         loadPlayer(pl->m_player2, c.p2);
         // The checkpoint holds the state from the start of its tick, so the first step after the load IS that
         // tick - whatever the game's tick counter says after the respawn (it can be one off). Lined up there.
-        g.shift = g.loadTick - counter::tickOf(pl);
+        g.shift = g.loadTick - tickNow(pl);
         g.alignNext = true;
     } else {
         // from the level start the ticks are the game's own, exactly like recording and playback count them
@@ -1110,25 +1352,45 @@ void onReset(PlayLayer* pl) {
     g.tick = g.loadTick;
 }
 
+void onUpdateStart() { g.groupStart = true; }
+
 void beforeStep(GJBaseGameLayer* l) {
+    // the first game step of an update (see onUpdateStart / the top of the file)
+    bool first = g.groupStart;
+    g.groupStart = false;
     if (!g.on || g.needLoad || g.runOver) return;
     auto pl = PlayLayer::get();
     if (!pl || pl != g.owner || static_cast<GJBaseGameLayer*>(pl) != l || !pl->m_player1) return;
     if (g.alignNext) {
         g.alignNext = false;
-        g.shift = g.loadTick - counter::tickOf(l);
+        g.shift = g.loadTick - tickNow(l);
     }
-    int f = counter::tickOf(l) + g.shift;
+    int f = tickNow(l) + g.shift;
     if (f < g.nextTick) return;                  // the same tick (a second step call inside it)
     g.nextTick = f + 1;
     g.tick = f;
+    // Checkpoints only on the first tick of an update. If the game's updates never start on a tick of ours (the
+    // first tick of every try does not count - a load always starts there), they are taken anywhere instead.
+    g.atGroup = first;
+    if (g.runActs++ > 0) {
+        ++g.acts;
+        if (first) ++g.groupActs;
+        if (!g.cpAnywhere && g.groupActs == 0 && g.acts >= 64) {
+            g.cpAnywhere = true;
+            log::warn("[bot] the game's updates do not start on a tick here - checkpoints are taken on any tick");
+        }
+    }
     bool dual = pl->m_gameState.m_isDualMode && pl->m_player2;
     // the button for this tick
     bool want = g.held;
     while (g.swIdx < g.sw.size() && g.sw[g.swIdx].tick <= f) want = g.sw[g.swIdx++].held;
 
-    if (f < g.from) {
-        // on the way to the part being tried: the first ticks after the checkpoint must be the recorded ones
+    if (f < g.from && g.phase == Phase::Search) {
+        // on the way to the switch being tried: compared with the recorded way (a different way is taken over)
+        prefixTick(pl, f, dual);
+        if (g.runOver) return;                   // (stuck on the way)
+    } else if (f < g.from) {
+        // moving a switch: the first ticks after the checkpoint must be the recorded ones
         if (g.validateLeft > 0) {
             uint64_t exp = 0;
             if (expectedAt(f, exp)) {

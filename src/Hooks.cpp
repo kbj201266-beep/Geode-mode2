@@ -647,6 +647,7 @@ class $modify(KtBaseLayer, GJBaseGameLayer) {
                 if (!kt::bot::searching()) break;
                 if (PlayLayer::get() != pl) break;
                 if (kt::bot::busy()) continue;
+                kt::bot::onUpdateStart();                  // (its checkpoints: only on an update's first tick)
                 burstStep(bypass, tps);                    // (see burstStep)
                 if (PlayLayer::get() != pl) break;
             }

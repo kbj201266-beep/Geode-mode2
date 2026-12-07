@@ -1264,32 +1264,9 @@ namespace {
     //   3. otherwise the edge lies inside the frame: binary search to 1/4096 frame (kRefineSteps runs)
     // Many edges are whole frames (a click the game keeps for later - a cube in the air - acts at the start of
     // the tick, like in CBF): those took 12 runs each before, now 1 or 2.
-    //
-    // Check (v1.10.18): the two ends lie right next to whole-frame runs whose result is already known, so they
-    // must agree with them:
-    //   far end  = next to the whole step that DIED: it must die too - except on the late side when the player
-    //              buffers the input (then it acts at the start of the tick = the last whole step that worked)
-    //   near end = next to the last whole step that WORKED: it must work too - except on the early side when the
-    //              player buffers (then it acts at the start of the tick before = the step that died)
-    // Before, a decimal run that disagreed was simply believed: when the game did not really split the tick (it
-    // acted a whole tick early / late, or at the middle), every click got the same made-up decimals (1.50f for
-    // everything). Now such an edge stays whole frames, and after 5 of them decimals are off for that count.
-    void refineAbort();
-    void refineInconsistent(bool ok) {
-        bool early = s.dir == RefDownEarly || s.dir == RefRelEarly;
-        log::warn("[counter] click {} {} {} edge: the decimal run {} although the whole-frame run next to it {} - "
-                  "the game did not split the tick as asked, this edge stays whole frames", s.k + 1,
-                  s.dir <= RefDownLate ? "press" : "release", early ? "early" : "late", ok ? "survived" : "died",
-                  ok ? "died" : "survived");
-        if (s.k < static_cast<int>(s.notes.size()))
-            s.notes[s.k] += std::string(s.notes[s.k].empty() ? "" : ", ") + "decimals did not match";
-        refineAbort();
-    }
-    // ran = false: the step could not be tried at all (it would cross another input) - counts as died, no check
-    void refineResult(bool ok, bool ran = true) {
-        bool early = s.dir == RefDownEarly || s.dir == RefRelEarly;
+    // (v2.0.0: exactly as in v1.10.15 again - the extra check of v1.10.18 is gone.)
+    void refineResult(bool ok) {
         if (s.refPhase == 0) {
-            if (ran && ok && (early || s.splitMoving)) { refineInconsistent(ok); return; }
             if (ok) { finishEdge(1.f - kEdgeEps * 0.5f); return; }
             s.refHi = 1.f - kEdgeEps;
             s.refPhase = 1;
@@ -1297,7 +1274,6 @@ namespace {
             return;
         }
         if (s.refPhase == 1) {
-            if (ran && !ok && (!early || s.splitMoving)) { refineInconsistent(ok); return; }
             if (!ok) { finishEdge(kEdgeEps * 0.5f); return; }
             s.refLo = kEdgeEps;
             s.refPhase = 2;
@@ -1384,7 +1360,7 @@ namespace {
         while (s.k < s.limit) {
             if (makeTrial(s.k, s.off, s.dir)) { s.needReset = true; return; }
             // a decimal step that would cross another input: the edge is before it
-            if (isRefine(s.dir)) { refineResult(false, false); continue; }
+            if (isRefine(s.dir)) { refineResult(false); continue; }
             // impossible shift (would cross another input) counts as the end of that side
             if (s.dir != Control && s.k < static_cast<int>(s.notes.size())) {
                 s.notes[s.k] += std::string(s.notes[s.k].empty() ? "" : ", ") + (s.dir <= DownLate ? "" : "rel") +
@@ -1933,6 +1909,10 @@ void refineUnsupported(double scale) {
 
 // the current physics tick (GD's progress counter / its step), for other tools that count in ticks
 int tickOf(GJBaseGameLayer* l) { return l ? rawFrame(l) : 0; }
+
+// how much GD's progress counter goes up per tick, as measured while playing (2 at 240 TPS) - Pathfinder v2
+// takes it once when its search starts and keeps it, so its tick numbers never move during a search
+double progStep() { return g_progStep; }
 
 // Pathfinder v2 searches instead of beforeStep running: the tick size is still learned every step
 void learn(GJBaseGameLayer* l) {

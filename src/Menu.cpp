@@ -1072,9 +1072,9 @@ namespace {
         void buildCounterSettings() {
             auto& c = Cfg::get();
             addSection("Counter Settings");
-            char const* decNames[3] = {"Frame decimals", "ms decimals", "Hz decimals"};      // 0, 1, 2 or 3
+            char const* decNames[3] = {"Frame decimals", "ms decimals", "Hz decimals"};      // 0 .. 10
             for (int k = 0; k < 3; ++k) {
-                m_dec[k] = addChoice(decNames[k], std::to_string(std::clamp(*decRef(k), 0, 3)),
+                m_dec[k] = addChoice(decNames[k], std::to_string(std::clamp(*decRef(k), 0, Cfg::kMaxDecimals)),
                                      menu_selector(ToolkitMenu::onDecimals), k);
             }
             // 0 = 240
@@ -1115,7 +1115,9 @@ namespace {
             int k = static_cast<CCNode*>(s)->getTag();
             if (k < 0 || k > 2 || !m_dec[k]) return;
             int* v = decRef(k);
-            *v = (std::clamp(*v, 0, 3) + 1) % 4;           // tap: 0 -> 1 -> 2 -> 3 -> 0
+            // tap: 0 -> 1 -> ... -> 10 -> 0 (v2.0.1: up to 10 decimals; more frame / ms decimals also make the
+            // counter measure the decimal edges finer - a little slower)
+            *v = (std::clamp(*v, 0, Cfg::kMaxDecimals) + 1) % (Cfg::kMaxDecimals + 1);
             Cfg::get().save();
             if (auto spr = static_cast<ButtonSprite*>(m_dec[k]->getNormalImage()))
                 spr->setString(std::to_string(*v).c_str());

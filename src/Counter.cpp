@@ -82,7 +82,17 @@ namespace {
     // 12 halvings: each edge to 1/4096 frame, so the window (two edges) is right to about 0.0003 frame and a 3rd
     // decimal shown is real (before: 10 halvings, 1/1024 frame - the 3rd decimal could be off by 1)
     constexpr int kRefineSteps = 12;
-    constexpr float kEdgeEps = 1.f / 4096.f;   // "just past the edge" / "just before the next frame"
+    constexpr double kEdgeEps = 1.0 / 4096.0;  // "just past the edge" / "just before the next frame"
+    // v2.0.1: up to 10 decimals. With 0-3 frame / ms decimals everything stays exactly as before (12 halvings,
+    // 1/4096 frame). More decimals: more halvings, so every decimal shown is measured - 4 decimals 16 runs per edge
+    // ... 10 decimals 36 runs (2^-36 frame). GD's physics are floats (about 7 digits): from the 8th decimal on the
+    // edge is where the game's own rounding flips - still the same every time, but finer than any real input.
+    int refineSteps() {
+        auto& c = Cfg::get();
+        int d = std::max(c.decFrames, c.decMs);
+        if (d <= 3) return kRefineSteps;
+        return std::min(36, static_cast<int>(std::ceil(d * 3.3219280948873622)) + 2);
+    }
     constexpr int kConverge = 4;         // a shifted run that matches the unshifted one this many ticks: survived
 
     constexpr int kSurvive = 120;        // the first (unchanged) run plays this many ticks past the last input
@@ -205,10 +215,12 @@ namespace {
         int k = 0, dir = 0, off = 0;
         // decimal windows: the running trial puts its moved input(s) between two frames (see kRefineSteps)
         bool refining = false;
-        float refLo = 0.f, refHi = 1.f, refMid = 0.5f;   // binary search, in frames past the whole-frame edge
+        double refLo = 0.0, refHi = 1.0, refMid = 0.5;   // binary search, in frames past the whole-frame edge
         int refPhase = 2;                    // 0 far end, 1 near end, 2 binary search (see refineResult)
         int refIter = 0;
-        struct Split { int tick; float tau; bool down; bool p1; };   // input at time tick + tau
+        int refSteps = kRefineSteps;         // halvings of this edge (see refineSteps)
+        double refEps = kEdgeEps;            // "just past the edge" of this edge: 2^-refSteps frame
+        struct Split { int tick; double tau; bool down; bool p1; };   // input at time tick + tau
         std::vector<Split> splits;
         size_t splitIdx = 0;
         bool splitBroken = false;            // the game did not split the tick as asked: result unknown
@@ -441,12 +453,12 @@ namespace {
             // CBF Count off: no decimals (whole frames), also for windows that were counted with decimals.
             // early / late edges with decimals: whole frames + the measured part of the next frame
             bool dec = Cfg::get().preciseCount;
-            auto edge = [dec](int whole, float frac) { return dec && frac >= 0.f ? static_cast<float>(whole) + frac : -1.f; };
-            auto make = [&](int frame, int w, bool shown, bool rel, CCPoint pos, float exact, float e, float l) {
+            auto edge = [dec](int whole, double frac) { return dec && frac >= 0.0 ? static_cast<double>(whole) + frac : -1.0; };
+            auto make = [&](int frame, int w, bool shown, bool rel, CCPoint pos, double exact, double e, double l) {
                 Cue c{frame, w, rel, pos, cbf(exact), e, l};
                 if (!shown) {                   // free input: no decimals, no edges
                     c.isFree = true;
-                    c.exact = c.earlyEdge = c.lateEdge = -1.f;
+                    c.exact = c.earlyEdge = c.lateEdge = -1.0;
                 }
                 out.push_back(c);
             };
@@ -697,9 +709,11 @@ namespace {
         // 10: frames in this file are real physics ticks (files without this line used GD's progress counter,
         //     2 per tick, and are converted when loaded)
         o << "ticks\n";
-        // 11: decimal edges per click "earlyFrac,lateFrac,relEarlyFrac,relLateFrac;" (-1 = not measured)
+        // 11: decimal edges per click "earlyFrac,lateFrac,relEarlyFrac,relLateFrac;" (-1 = not measured). v2.0.1:
+        //     12 digits (before 4) - enough for 10 decimals; older versions read them the same way
         for (auto& x : s.results) {
-            std::snprintf(fb, sizeof fb, "%.4g,%.4g,%.4g,%.4g;", x.earlyFrac, x.lateFrac, x.relEarlyFrac, x.relLateFrac);
+            std::snprintf(fb, sizeof fb, "%.12g,%.12g,%.12g,%.12g;", x.earlyFrac, x.lateFrac, x.relEarlyFrac,
+                          x.relLateFrac);
             o << fb;
         }
         o << '\n';
@@ -867,8 +881,8 @@ namespace {
             while (pos < str.size() && idx < s.results.size()) {
                 auto end = str.find(';', pos);
                 if (end == std::string::npos) break;
-                float a, b, c, d;
-                if (std::sscanf(str.substr(pos, end - pos).c_str(), "%f,%f,%f,%f", &a, &b, &c, &d) == 4) {
+                double a, b, c, d;
+                if (std::sscanf(str.substr(pos, end - pos).c_str(), "%lf,%lf,%lf,%lf", &a, &b, &c, &d) == 4) {
                     auto& r = s.results[idx];
                     r.earlyFrac = a; r.lateFrac = b; r.relEarlyFrac = c; r.relLateFrac = d;
                 }
@@ -1111,7 +1125,9 @@ namespace {
         int edge = side == RefDownEarly ? r.early : side == RefDownLate ? r.late
                  : side == RefRelEarly ? r.relEarly : r.relLate;
         // the edge lies between the last step that worked and the next one (one unit of ticks further)
-        double shift = (early ? -1.0 : 1.0) * (edge + static_cast<double>(s.refMid) * s.unit);
+        double sign = early ? -1.0 : 1.0;
+        double part = sign * s.refMid * s.unit;           // the part of a frame (kept apart: full precision)
+        double shift = sign * edge + part;
         std::vector<int> moved;
         bool pressOnly = !relOnly && c.rel >= 0 && pressAlone(click);
         if (relOnly) {
@@ -1122,12 +1138,16 @@ namespace {
             if (c.rel >= 0 && !pressOnly) moved.push_back(c.rel);    // same rule as the whole-frame search
         }
         int lastTick = 0;
+        // (the smallest part of a tick a split may have: 1e-4 as before, smaller only for more than 3 decimals)
+        double minTau = std::min(1e-4, s.refEps * 0.5);
         for (int idx : moved) {
             auto const& in = s.macro[idx];
-            double t = in.frame + shift;
-            int k = static_cast<int>(std::floor(t));
-            float tau = static_cast<float>(t - k);
-            if (tau < 1e-4f) tau = 1e-4f;
+            // whole ticks and the part of a tick apart: frame + shift as one double would lose the last decimals
+            int whole = in.frame + static_cast<int>(sign) * edge;
+            double fl = std::floor(part);
+            int k = whole + static_cast<int>(fl);
+            double tau = part - fl;
+            tau = std::clamp(tau, minTau, 1.0 - minTau);
             s.splits.push_back({k, tau, in.down, in.p1});
             lastTick = std::max({lastTick, in.frame, k + 1});
         }
@@ -1159,10 +1179,13 @@ namespace {
         return true;
     }
 
-    float& fracOf(Result& r, int side) {
+    double& fracOf(Result& r, int side) {
         return side == RefDownEarly ? r.earlyFrac : side == RefDownLate ? r.lateFrac
              : side == RefRelEarly ? r.relEarlyFrac : r.relLateFrac;
     }
+    // decimals in the log: as many as shown (at least 3)
+    int logDecimals() { return std::clamp(std::max(Cfg::get().decFrames, 3), 3, Cfg::kMaxDecimals); }
+    std::string decText(double v) { return fmt::format("{:.{}f}", v, logDecimals()); }
 
     void advanceClick() {
         ++s.k;
@@ -1180,9 +1203,9 @@ namespace {
         auto& r = s.results[s.k];
         r.counted = true;          // the click window is final: it appears on screen now
         ++s.version;
-        float ex = r.exactWindow();
+        double ex = r.exactWindow();
         log::info("[counter] click {} (frame {}): window {}f (-{} / +{}){}", s.k + 1, r.frame, r.window(),
-                  r.early, r.late, ex >= 0 ? fmt::format("  decimal {:.3f}", ex) : std::string());
+                  r.early, r.late, ex >= 0 ? "  decimal " + decText(ex) : std::string());
         auto const& c = s.clicks[s.k];
         // counted to the end of the unchanged run (cpOk 4): a release at / past that end cannot be measured
         bool relPastEnd = c.rel >= 0 && s.k < static_cast<int>(s.cpOk.size()) && s.cpOk[s.k] == 4 &&
@@ -1200,9 +1223,9 @@ namespace {
         auto& r = s.results[s.k];
         r.relCounted = true;       // the release window is final
         ++s.version;
-        float ex = r.exactRelWindow();
+        double ex = r.exactRelWindow();
         log::info("[counter] click {} release: window {}f (-{} / +{}){}", s.k + 1, r.relWindow(), r.relEarly,
-                  r.relLate, ex >= 0 ? fmt::format("  decimal {:.3f}", ex) : std::string());
+                  r.relLate, ex >= 0 ? "  decimal " + decText(ex) : std::string());
         advanceClick();
     }
 
@@ -1216,14 +1239,16 @@ namespace {
                      (s.cpOk[s.k] == 1 || s.cpOk[s.k] == 2 || s.cpOk[s.k] == 5);
         if (!Cfg::get().preciseCount || s.refineOff || !exact) return false;
         if (!s.sideDied) {
-            fracOf(r, refSide) = 0.f;      // edge set by another input / the search limit: no decimals past it
+            fracOf(r, refSide) = 0.0;      // edge set by another input / the search limit: no decimals past it
             return false;
         }
         s.dir = refSide;
-        s.refLo = 0.f;
-        s.refHi = 1.f;
+        s.refSteps = refineSteps();        // (more decimals shown: measured finer, see refineSteps)
+        s.refEps = std::ldexp(1.0, -s.refSteps);
+        s.refLo = 0.0;
+        s.refHi = 1.0;
         s.refPhase = 0;                    // first the far end of the frame (see refineResult)
-        s.refMid = 1.f - kEdgeEps;
+        s.refMid = 1.0 - s.refEps;
         s.refIter = 0;
         s.sideDied = false;
         return true;
@@ -1252,8 +1277,8 @@ namespace {
     }
 
     // the edge of this side is found: frac (part of a frame past the whole-frame edge), stored in ticks
-    void finishEdge(float frac) {
-        fracOf(s.results[s.k], s.dir) = frac * static_cast<float>(s.unit);
+    void finishEdge(double frac) {
+        fracOf(s.results[s.k], s.dir) = frac * static_cast<double>(s.unit);
         nextSide();
     }
 
@@ -1264,36 +1289,38 @@ namespace {
     //   3. otherwise the edge lies inside the frame: binary search to 1/4096 frame (kRefineSteps runs)
     // Many edges are whole frames (a click the game keeps for later - a cube in the air - acts at the start of
     // the tick, like in CBF): those took 12 runs each before, now 1 or 2.
-    // (v2.0.0: exactly as in v1.10.15 again - the extra check of v1.10.18 is gone.)
+    // (v2.0.0: exactly as in v1.10.15 again - the extra check of v1.10.18 is gone. v2.0.1: the same steps in
+    // double, and as many halvings as the decimals shown need - 12 for up to 3 decimals, like before.)
     void refineResult(bool ok) {
+        double eps = s.refEps;
         if (s.refPhase == 0) {
-            if (ok) { finishEdge(1.f - kEdgeEps * 0.5f); return; }
-            s.refHi = 1.f - kEdgeEps;
+            if (ok) { finishEdge(1.0 - eps * 0.5); return; }
+            s.refHi = 1.0 - eps;
             s.refPhase = 1;
-            s.refMid = kEdgeEps;
+            s.refMid = eps;
             return;
         }
         if (s.refPhase == 1) {
-            if (!ok) { finishEdge(kEdgeEps * 0.5f); return; }
-            s.refLo = kEdgeEps;
+            if (!ok) { finishEdge(eps * 0.5); return; }
+            s.refLo = eps;
             s.refPhase = 2;
             s.refIter = 0;
-            s.refMid = (s.refLo + s.refHi) * 0.5f;
+            s.refMid = (s.refLo + s.refHi) * 0.5;
             return;
         }
         if (ok) s.refLo = s.refMid;
         else s.refHi = s.refMid;
-        if (++s.refIter < kRefineSteps) {
-            s.refMid = (s.refLo + s.refHi) * 0.5f;
+        if (++s.refIter < s.refSteps) {
+            s.refMid = (s.refLo + s.refHi) * 0.5;
             return;
         }
-        // the edge lies between refLo and refHi (1/4096 frame apart): take the middle
-        finishEdge((s.refLo + s.refHi) * 0.5f);
+        // the edge lies between refLo and refHi (2^-refSteps frame apart): take the middle
+        finishEdge((s.refLo + s.refHi) * 0.5);
     }
 
     // the game did not split the tick as asked (time warp, another mod...): this edge stays whole frames
     void refineAbort() {
-        fracOf(s.results[s.k], s.dir) = -1.f;
+        fracOf(s.results[s.k], s.dir) = -1.0;
         if (++s.refineFails >= 5 && !s.refineOff) {
             s.refineOff = true;
             log::warn("[counter] decimal windows: the game did not split ticks as expected 5 times - whole frames "
@@ -1473,7 +1500,7 @@ namespace {
             // decimal step: the input refMid frames past the whole-frame edge (between two frames)
             bool early = s.dir == RefDownEarly || s.dir == RefRelEarly;
             s.lastTrial = std::string(s.dir <= RefDownLate ? "click " : "release ") + "edge " + (early ? "-" : "+") +
-                          fmt::format("{:.3f}", s.refMid) + (s.splitBroken ? " ?" : ok ? " ok" : " died");
+                          decText(s.refMid) + (s.splitBroken ? " ?" : ok ? " ok" : " died");
             if (!s.trialPath.empty() && !ok) {
                 s.lines.push_back({s.trialPath, ok});
                 if (s.lines.size() > kMaxLines) s.lines.erase(s.lines.begin());
@@ -1725,7 +1752,7 @@ void beforeStep(GJBaseGameLayer* l) {
             // that cue was skipped without its sound. Now only cues far behind (a jump) stay silent.
             if (f - c.frame > 3) continue;
             // the window number is shown bottom right (with the Hz you need, see View.cpp), not in the middle
-            if (Cfg::get().counterSfx) playCue(c.window, c.exact);
+            if (Cfg::get().counterSfx) playCue(c.window, static_cast<float>(c.exact));
         }
     }
 }
@@ -1823,7 +1850,8 @@ void armCbfSplit() {
     g_cbfArmed = g_cbfTaken = false;
     if (s.splitIdx >= s.splits.size()) return;
     auto const& sp = s.splits[s.splitIdx];
-    g_cbf.tau = std::clamp(sp.tau, 1e-4f, 0.9999f);
+    double minTau = std::min(1e-4, s.refEps * 0.5);     // (1e-4 as before; smaller only for more decimals)
+    g_cbf.tau = std::clamp(sp.tau, minTau, 1.0 - minTau);
     g_cbf.down = sp.down;
     g_cbf.p1 = sp.p1;
     g_cbfArmed = true;
@@ -2311,13 +2339,17 @@ std::string infoText() {
         if (!r.counted && note.empty()) continue;
         o << "#" << (i + 1) << "  frame " << r.frame;
         // decimal window, and the exact click rate needed for it (TPS / window)
-        float tpsNow = Cfg::get().windowTps();     // the replay's TPS (its windows are in its ticks)
-        // window with 3 decimals, how far early / late (decimals), its length in ms and the Hz that always hits it
-        auto dec = [tpsNow](float v, int early, float ef, int late, float lf) {
-            if (v <= 0.001f) return std::string();
-            std::string edges = ef >= 0.f && lf >= 0.f ? fmt::format(" [-{:.3f} / +{:.3f}]", early + ef, late + lf)
-                                                       : std::string();
-            return fmt::format(" = {:.3f}f{}, {:.3f} ms, {:.1f} Hz", v, edges, v * 1000.f / tpsNow, tpsNow / v);
+        double tpsNow = Cfg::get().windowTps();    // the replay's TPS (its windows are in its ticks)
+        // window with its decimals (as many as shown, at least 3), how far early / late, its length in ms and the
+        // Hz that always hits it
+        int nd = logDecimals();
+        auto dec = [tpsNow, nd](double v, int early, double ef, int late, double lf) {
+            if (v <= 0.001) return std::string();
+            std::string edges = ef >= 0.0 && lf >= 0.0
+                                    ? fmt::format(" [-{:.{}f} / +{:.{}f}]", early + ef, nd, late + lf, nd)
+                                    : std::string();
+            return fmt::format(" = {:.{}f}f{}, {:.{}f} ms, {:.1f} Hz", v, nd, edges, v * 1000.0 / tpsNow, nd,
+                               tpsNow / v);
         };
         if (r.counted) {
             if (r.shown())

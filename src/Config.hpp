@@ -22,7 +22,8 @@
     X(btnScale, 0.55f) X(btnX, 0.92f) X(btnY, 0.55f) \
     X(hitLine, 0.35f) X(boxFillAlpha, 1.f)
 // cbf1..cbf9: the colors of the old fixed window groups. Only read once, to give the first band list the colors
-// you had picked. decFrames / decMs / decHz: decimals shown (0-3). frameTps: the frames of a window are counted
+// you had picked. decFrames / decMs / decHz: decimals shown (0-10, v2.0.1: before 0-3; more frame / ms decimals
+// also make the counter measure the decimal edges finer, see Counter.cpp refineSteps). frameTps: the frames of a window are counted
 // at this TPS (0 = the game's TPS). multiGap: presses this many frames apart or less count as one multi-press.
 #define KT_INTS(X) X(trailLen, 90) X(pathLen, 90) X(trailTicks, 480) \
     X(cbf1, 0xF34D86) X(cbf2, 0xF34F53) X(cbf3, 0xEFAF5F) X(cbf4, 0xF4F789) X(cbf5, 0x96F198) \
@@ -79,6 +80,10 @@ struct Cfg {
     float frameBase() const { return frameTps > 0 ? static_cast<float>(frameTps) : 240.f; }
     // a length in the replay's ticks as frames at frameBase()
     float toFrames(float ticks) const { return ticks * frameBase() / windowTps(); }
+    // the same in double, for the numbers shown with up to 10 decimals (a float only holds about 7 digits)
+    double framesOf(double ticks) const {
+        return ticks * static_cast<double>(frameBase()) / static_cast<double>(windowTps());
+    }
 
     // The band of a window (index into bands, -1 = no band fits). A window without decimals (whole frames only:
     // W frames work) counts as W - 0.5: 1 -> "0-1", 2 -> "1-2" ...
@@ -103,8 +108,9 @@ struct Cfg {
     std::string multiLabel(int n) const;
     std::string* multiLabelRef(int n);
 
-    // a number with 0, 1 or 2 decimals ("Frame decimals" ...)
-    static std::string num(float v, int decimals);
+    // a number with 0 .. 10 decimals ("Frame decimals" ...)
+    static constexpr int kMaxDecimals = 10;
+    static std::string num(double v, int decimals);
 
     // changes whenever something that the overlay shows changes (bands, decimals, labels)
     long long displayKey() const;

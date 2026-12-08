@@ -81,9 +81,9 @@ void Cfg::load() {
         int const* old[9] = {&cbf1, &cbf2, &cbf3, &cbf4, &cbf5, &cbf6, &cbf7, &cbf8, &cbf9};
         for (size_t i = 0; i < bands.size() && i < 9; ++i) bands[i].color = *old[i] & 0xFFFFFF;
     }
-    decFrames = std::clamp(decFrames, 0, 3);
-    decMs = std::clamp(decMs, 0, 3);
-    decHz = std::clamp(decHz, 0, 3);
+    decFrames = std::clamp(decFrames, 0, kMaxDecimals);
+    decMs = std::clamp(decMs, 0, kMaxDecimals);
+    decHz = std::clamp(decHz, 0, kMaxDecimals);
 }
 
 void Cfg::save() const {
@@ -176,9 +176,9 @@ std::string Cfg::multiLabel(int n) const {
     return p ? *p : std::string();
 }
 
-std::string Cfg::num(float v, int decimals) {
-    char b[32];
-    std::snprintf(b, sizeof b, "%.*f", std::clamp(decimals, 0, 3), v);
+std::string Cfg::num(double v, int decimals) {
+    char b[64];
+    std::snprintf(b, sizeof b, "%.*f", std::clamp(decimals, 0, kMaxDecimals), v);
     return b;
 }
 

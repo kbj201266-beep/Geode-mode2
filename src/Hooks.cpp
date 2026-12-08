@@ -525,10 +525,15 @@ class $modify(KtBaseLayer, GJBaseGameLayer) {
         else GJBaseGameLayer::update(1.f / 60.f);
     }
 
-    // work per drawn frame of a counting / Pathfinder v2 burst: as much as possible (~14 drawn frames per
-    // second), but the menu stays smooth while it is open
+    // work per drawn frame of a counting burst: as much as possible (~14 drawn frames per second), but the menu
+    // stays smooth while it is open
     static std::chrono::milliseconds burstBudget() {
         return kt::ui::isOpen() ? std::chrono::milliseconds(20) : std::chrono::milliseconds(70);
+    }
+    // Pathfinder v2's work per drawn frame (v2.0.1): 25 ms - about 30 drawn frames per second (before: 70 ms like
+    // the counter, ~14 per second - it looked laggy); 16 ms while the menu is open
+    static std::chrono::milliseconds botBudget() {
+        return kt::ui::isOpen() ? std::chrono::milliseconds(16) : std::chrono::milliseconds(25);
     }
 
     // the TPS you set (Physical TPS), never below 240
@@ -637,12 +642,21 @@ class $modify(KtBaseLayer, GJBaseGameLayer) {
         bool bypass = c.tpsBypass && c.tps >= 241.f;
         double tps = bypass ? userTps() : 240.0;
         auto t0 = std::chrono::steady_clock::now();
-        auto budget = burstBudget();
+        auto budget = botBudget();
         int stepsBefore = g_steps;
+        int loads = 0;
         {
             FastForward ff;
             for (int i = 0; i < 50000; ++i) {
-                if (std::chrono::steady_clock::now() - t0 > budget) break;
+                auto used = std::chrono::steady_clock::now() - t0;
+                if (used > budget) break;
+                // the next try's load (a level reset - the slow part of a try in big levels) only if it still fits
+                // into this frame, or right at its start; before, a frame could run far over its time
+                if (kt::bot::loadPending()) {
+                    auto load = std::chrono::duration<double, std::milli>(kt::bot::loadMs());
+                    if (used + load > budget && (loads > 0 || used > budget / 4)) break;
+                    ++loads;
+                }
                 kt::bot::update(pl);                       // finish the try / load the next one
                 if (!kt::bot::searching()) break;
                 if (PlayLayer::get() != pl) break;
@@ -790,7 +804,10 @@ class $modify(KtPlayer, PlayerObject) {
         bool ground2 = dual && p2->m_isOnGround;
         g_cbfStart[0] = this->getPosition();
         if (dual) g_cbfStart[1] = p2->getPosition();
-        float a = dt * sp.tau, b = dt * (1.f - sp.tau);
+        // (v2.0.1: tau is a double - up to 10 decimals; the two parts are computed in double, then given to the
+        // game as its floats)
+        float a = static_cast<float>(static_cast<double>(dt) * sp.tau);
+        float b = static_cast<float>(static_cast<double>(dt) * (1.0 - sp.tau));
         auto partBefore = [&](PlayerObject* p, bool startedOnGround) {
             p->update(a);
             // (CBF: fixes late inputs on platforms that move down)

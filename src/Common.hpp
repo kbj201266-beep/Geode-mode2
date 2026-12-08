@@ -152,12 +152,13 @@ namespace counter {
         int window() const { return early + late + unit; }
         int relWindow() const { return relEarly + relLate + unit; }
         // Sub-frame precision (Decimal windows): how far past each whole-frame edge the input can still go,
-        // measured with 8 physics steps per frame (like inputs between frames / CBF). -1 = not measured.
-        float earlyFrac = -1.f, lateFrac = -1.f, relEarlyFrac = -1.f, relLateFrac = -1.f;
+        // measured with the input between two frames (like CBF). -1 = not measured. Doubles (v2.0.1): up to 10
+        // decimals can be shown - a float only holds about 7 digits.
+        double earlyFrac = -1.0, lateFrac = -1.0, relEarlyFrac = -1.0, relLateFrac = -1.0;
         // the window as a length in frames with decimals (e.g. 3.375), -1 if not measured
-        float exactWindow() const { return earlyFrac < 0 || lateFrac < 0 ? -1.f : early + late + earlyFrac + lateFrac; }
-        float exactRelWindow() const {
-            return relEarlyFrac < 0 || relLateFrac < 0 ? -1.f : relEarly + relLate + relEarlyFrac + relLateFrac;
+        double exactWindow() const { return earlyFrac < 0 || lateFrac < 0 ? -1.0 : early + late + earlyFrac + lateFrac; }
+        double exactRelWindow() const {
+            return relEarlyFrac < 0 || relLateFrac < 0 ? -1.0 : relEarly + relLate + relEarlyFrac + relLateFrac;
         }
         // under 25 frames (240 TPS frames): a real window; 25+ is a free input
         bool shown() const;
@@ -172,15 +173,15 @@ namespace counter {
     inline bool Result::relShown() const { return shownWindow(relWindow(), unit); }
     inline bool listed(bool shown) { return shown || Cfg::get().showFree; }
     // a measured decimal length, or -1 when CBF Count is off (then everything is whole frames)
-    inline float cbf(float exact) { return Cfg::get().preciseCount ? exact : -1.f; }
+    inline double cbf(double exact) { return Cfg::get().preciseCount ? exact : -1.0; }
     struct Cue {                 // one counted press or release, as shown in the level
         int frame;
         int window;
         bool release;
         cocos2d::CCPoint pos;    // where it happened in the level
-        float exact = -1.f;      // window length with decimals (Decimal windows), -1 = whole frames only
+        double exact = -1.0;     // window length with decimals (Decimal windows), -1 = whole frames only
         // how far the input could be early / late (frames, with decimals) - its window is early + late; -1 = unknown
-        float earlyEdge = -1.f, lateEdge = -1.f;
+        double earlyEdge = -1.0, lateEdge = -1.0;
         // multi-press ("dongta"): how many presses happen on the same frame (within the gap) as this one; 0 = alone
         int multi = 0;
         bool isFree = false;      // a 25+ frame window (free input), shown as "25+"
@@ -261,7 +262,7 @@ namespace counter {
     StepPlan planStep(GJBaseGameLayer* l);
     // the split tick runs like Click Between Frames: one normal step, only the players' movement is split at
     // tau (the PlayerObject::update hook takes the split once, the moved input happens in the middle)
-    struct CbfSplit { float tau = 0.5f; bool down = true; bool p1 = true; };
+    struct CbfSplit { double tau = 0.5; bool down = true; bool p1 = true; };
     void armCbfSplit();                  // before the split tick
     bool takeCbfSplit(CbfSplit& out);    // player 1's update of that tick: true once
     void cbfSplitDone();                 // after the split tick
@@ -289,14 +290,17 @@ namespace counter {
     std::string adoptBotReplay(std::vector<Input> const& inputs, std::vector<BotTick> const& track, int tps);
 }
 
-// Pathfinder v2: a bot that plays the level by itself until it finds a way to the end (Bot.cpp). It presses as
-// early and lets go as late as it can, at your TPS, using practice checkpoints so a try never restarts the level.
-// The way it finds becomes a replay that the replay bot (Playback) plays.
+// Pathfinder v2: a bot that plays the level by itself until it finds a way to the end (Bot.cpp). It leaves out the
+// clicks that change nothing, presses as early and lets go as late as it can, at your TPS, using practice
+// checkpoints so a try never restarts the level. The way it finds becomes a replay that the replay bot (Playback)
+// plays.
 namespace bot {
     std::string start();         // "Find Path" (returns what happens, or why it cannot start)
     std::string stop();          // "Stop": the search ends, the level restarts
     bool searching();            // the search runs (the mod plays the level, many tries per frame)
     bool busy();                 // a try just ended / the next one must be loaded (no game step now)
+    bool loadPending();          // the next try must be loaded now (a level reset)
+    double loadMs();             // how long a load takes (ms, average of the last ones)
     bool injecting();            // the bot is pressing right now (not you)
     bool holdAttempts();         // its tries and its restart are not your attempts
     bool restartPending();       // the level restarts on the next frame (after Stop)

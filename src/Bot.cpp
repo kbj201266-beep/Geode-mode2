@@ -18,6 +18,13 @@
 //  - Flying (ship, wave, UFO, swing), v1.10.19: when going down after a release dies and going up there (the
 //    latest press) dies at the same spot too - a saw above, a spike below - the release before was too late. It
 //    lets go 1 tick earlier at once, then 2, 3 ... until the player gets past that spot.
+//  - After a mode change (v2.0.1: a portal to cube, ship, ball, UFO, wave, robot, spider or swing, a size or dual
+//    portal, a gravity change that is not a click of the ball / spider / swing): when the tries keep dying at most
+//    10 blocks after it (60 tries without getting a block further), the way INTO the portal is tried first: a
+//    hold / release in the mode before, right before the portal first, then 1 tick earlier, 2, 3 ... (at most
+//    0.75 s before it), then the switch before the portal earlier, tick by tick, and so on (16 switches at most,
+//    about 40 tries each; a try that gets further is followed up as usual). As soon as a try gets past the spot,
+//    it searches on normally from there. Nothing is thrown away (see "Back when it can't go forward").
 //  - Only ticks where a switch can change anything are tried: a cube jumps only on the ground or on an orb, a
 //    release only matters for the ship / wave / robot / dash orbs / on the ground... In the air one tick right
 //    before the landing stands for all the others. Ticks where something happens (a pad, a portal, landing,
@@ -36,9 +43,15 @@
 //  - The way to the switch being tried is compared tick by tick with the recorded one. If it goes differently,
 //    nothing is thrown away any more (v2.0.0): the game is right - the recorded way is replaced from there, and
 //    if the way dies there now, it is cut where it died and the search goes on from that spot.
-//  - Found: "hold as early, let go as late as you can" (like the window counter): every press is moved earlier
+//  - Found, v2.0.1: first every click that changes nothing is left out - the way without that press (and its
+//    release) must come back to exactly the same state after it, or reach the end; a click that is needed stays.
+//    So the bot only clicks where it has to.
+//  - Then "hold as early, let go as late as you can" (like the window counter): every press is moved earlier
 //    and every release later (1, 2, 4, 8 ... ticks, then halving) as long as the way stays the same after it
 //    (the same state a little later, or the end of the level). Then the whole way is played once from the start.
+//  - Speed (v2.0.1): the work per drawn frame is sized for ~30 drawn frames per second (before: 70 ms per frame,
+//    ~14 per second - it looked laggy), and a try's load (the level reset, the slow part in big levels) only
+//    starts when it still fits into the frame (Hooks.cpp, botBurst). The log shows ms per load and ticks per try.
 //  - It runs at your TPS (Physical TPS): another TPS has slightly other physics, so it finds another way.
 //  - The way is saved as a new replay "<level> bot" (its clicks and its whole path, one point per tick) and the
 //    replay bot (Playback) plays it right away. It can be counted like any replay.
@@ -75,8 +88,16 @@ namespace {
     // blocks) before the spot, every time in a row twice as far.
     constexpr int kStuckTries = 250;
     constexpr float kJumpBase = 90.f;
+    // after a mode change (v2.0.1, see portalStart)
+    constexpr int kPortalStuck = 60;          // tries without a block further before it looks for a mode change
+    constexpr int kPortalTries = 40;          // tries per switch before the portal (on average, 400 at most)
+    constexpr int kPortalSteps = 16;          // switches before one mode change tried at most
+    constexpr float kPortalReach = 300.f;     // the mode change is at most 10 blocks before the spot
+    constexpr double kPortalBack = 0.75;      // switches at most this many seconds before the portal
+    // leaving out needless clicks (v2.0.1, see nextPrune): stops after this long
+    constexpr float kPruneSeconds = 30.f;
 
-    enum class Phase { Search, Canon, Verify };
+    enum class Phase { Search, Prune, Canon, Verify };
     enum class End { None, Dead, Covered, Done, Converged, Bad, TooLong };
 
     struct Snap { float x = 0.f, y = 0.f, rot = 0.f; double yv = 0.0; bool ok = false; };
@@ -199,7 +220,7 @@ namespace {
         int cMoved = 0, cRuns = 0;
         Clock::time_point canonT0;
         Buf buf, good;
-        int verifyTry = 0;                    // 0 = the way with the moved switches, 1 = as the search found it
+        int verifyTry = 0;                    // 0 = with the moved switches, 1 = needless clicks out, 2 = as found
         // ---- checkpoints ----
         std::vector<Cp> cps;
         // ---- the try running now ----
@@ -238,6 +259,27 @@ namespace {
         int sinceBest = 0;                    // tries since then without getting a block further
         float bestMark = 0.f, jumpDist = kJumpBase;
         float bestX = 0.f;
+        // ---- v2.0.1 ----
+        // leaving out needless clicks (prune)
+        size_t pruneK = 0;
+        int pRemoved = 0, pRuns = 0;
+        Clock::time_point pruneT0;
+        std::vector<Sw> finPruned;            // the way after that (checked from the start if the moved one fails)
+        // after a mode change (see portalStart)
+        struct Portal {
+            bool on = false;
+            int tick = 0, lo = 0, hi = 0;     // the first tick of the new mode; the switches tried: lo .. hi - 1
+            float spot = 0.f;                 // where the tries die
+            int j = 0, start = 0;             // the piece of the way whose switches are tried: index, start tick
+            bool held = false;
+            int tries = 0, budget = 0, steps = 0, total = 0;
+            float checkedX = -1e9f;           // the spot looked at last (not again for the same spot)
+        } portal;
+        int portalEps = 0, portalWins = 0;
+        // speed: how long a load takes (average: the burst only starts a load that still fits), ticks per try
+        double loadEma = 0.0, loadSum = 0.0;
+        int loadN = 0, tickN = 0;
+        long long tickSum = 0;
         Clock::time_point t0, rateT, logT;
         int rateRuns = 0;
         float rate = 0.f;
@@ -279,6 +321,7 @@ namespace {
         add(p->m_isShip); add(p->m_isBird); add(p->m_isBall); add(p->m_isDart); add(p->m_isRobot);
         add(p->m_isSpider); add(p->m_isSwing); add(p->m_isUpsideDown); add(p->m_isOnGround); add(p->m_isDashing);
         add(p->m_isSideways); add(p->m_isGoingLeft); add(p->m_isOnSlope); add(p->m_jumpBuffered);
+        add(p->m_vehicleSize < 0.99f);        // bit 14, v2.0.1: mini (a size portal is an event too)
         return f;
     }
     uint64_t playerSig(PlayerObject* p, uint64_t h, bool rounded) {
@@ -341,6 +384,16 @@ namespace {
         for (int j = 0; j < 2 && !ev; ++j)
             if (prev.p[j].ok && now.p[j].ok && std::fabs(prev.p[j].yv - now.p[j].yv) > 1.0) ev = true;
         if (ev) prev.rel |= 3;
+    }
+    // player 1's game mode for "after a mode change" (portalStart): ship, UFO, ball, wave, robot, spider, swing
+    // (none of them = cube), mini, two players, and gravity - except in the ball, the spider and the swing, where a
+    // click flips it
+    uint32_t modeOf(TickRec const& r) {
+        uint32_t m = r.fl & 0x7Fu;
+        if ((m & 0x64u) == 0) m |= r.fl & 0x80u;
+        m |= r.fl & 0x4000u;
+        if (r.p[1].ok) m |= 0x10000u;
+        return m;
     }
     counter::BotTick botTick(TickRec const& r) {
         counter::BotTick b;
@@ -441,6 +494,8 @@ namespace {
         g.seen.release();
         g.fin.clear();
         g.finFirst.clear();
+        g.finPruned.clear();
+        g.portal.on = false;
         std::vector<uint64_t>().swap(g.finSig);
         std::vector<uint64_t>().swap(g.finQSig);
         std::vector<counter::BotTick>().swap(g.finTrack);
@@ -510,6 +565,7 @@ namespace {
         g.buf.from = g.from;
         ++g.runs;
         g.expectReset = true;
+        auto lt0 = Clock::now();
         if (cp < 0) {
             pl->resetLevelFromStart();
         } else {
@@ -526,6 +582,11 @@ namespace {
             pl->m_isPracticeMode = oldPractice;
         }
         g.expectReset = false;
+        // how long the load took (the level reset is the slow part of a try in big levels)
+        double ms = std::chrono::duration<double, std::milli>(Clock::now() - lt0).count();
+        g.loadEma = g.loadEma > 0.0 ? g.loadEma * 0.8 + ms * 0.2 : ms;
+        g.loadSum += ms;
+        ++g.loadN;
         // GD's short pause after a respawn runs no physics at all - skipped, it only cost time
         pl->m_resumeTimer = 0;
         // the first update after the load runs exactly its ticks (nothing left over from the last try), and it
@@ -871,7 +932,157 @@ namespace {
         return true;
     }
 
+    // ---------- after a mode change (v2.0.1, see the top of the file) ----------
+    // the latest mode change on the way tried last, at most kPortalReach before the spot: the first tick of the
+    // new mode (-1 = none); atX = where it is
+    int findModeChange(float spot, float& atX) {
+        int d = static_cast<int>(g.path.size()) - 1;
+        bool have = false;
+        uint32_t after = 0;
+        int afterT = -1, looked = 0;
+        float afterX = 0.f;
+        for (int j = d; j >= 0; --j) {
+            Seg const& s = g.path[static_cast<size_t>(j)];
+            if (s.rec.empty()) continue;
+            int last = s.start + static_cast<int>(s.rec.size()) - 1;
+            if (j < d) last = std::min(last, g.path[static_cast<size_t>(j + 1)].start - 1);
+            for (int t = last; t >= s.start; --t) {
+                TickRec const& r = s.rec[static_cast<size_t>(t - s.start)];
+                float x = r.p[0].x;
+                if (x < spot - kPortalReach || ++looked > g.tps * 6) return -1;
+                uint32_t m = modeOf(r);
+                if (have && m != after && x <= spot) {
+                    atX = afterX;
+                    return afterT;
+                }
+                have = true;
+                after = m;
+                afterT = t;
+                afterX = x;
+            }
+        }
+        return -1;
+    }
+
+    void portalEnd(bool ok) {
+        auto& E = g.portal;
+        if (!E.on) return;
+        E.on = false;
+        if (ok) ++g.portalWins;
+        log::info("[bot] mode change at tick {}: {} ({} tries)", E.tick,
+                  ok ? "a way into it got past the spot" : "the switches before it did not help - searching on as usual",
+                  E.total);
+    }
+
+    // the switch at tick c after piece s was tried already (or can not be tried there)
+    bool triedSwitch(Seg const& s, int c) {
+        if (c <= s.start) return true;
+        size_t i = static_cast<size_t>(c - s.start);
+        return i >= s.rec.size() || g.seen.has(key(c, s.held, !s.held, s.rec[i]));
+    }
+
+    // Piece j of the way: its switches from E.lo to hi - 1 come first, the latest first (hi = the portal, or the
+    // switch after it on the way - that one earlier), and the pieces after it are put aside (they come back later,
+    // see pickNext). None left there: the piece before it, with its switch as the new hi. Returns true if the next
+    // try is picked.
+    bool portalLevel(int j, int hi) {
+        auto& E = g.portal;
+        while (true) {
+            if (j < 0 || E.steps >= kPortalSteps || hi <= E.lo) {
+                portalEnd(false);
+                return false;
+            }
+            ++E.steps;
+            Seg& s = g.path[static_cast<size_t>(j)];
+            auto first = s.cands.begin() + static_cast<std::ptrdiff_t>(std::min(s.next, s.cands.size()));
+            auto mid = std::stable_partition(first, s.cands.end(),
+                                             [&](int c) { return c >= E.lo && c < hi && !triedSwitch(s, c); });
+            std::sort(first, mid, [](int a, int b) { return a > b; });
+            int n = static_cast<int>(mid - first);
+            if (n == 0) {
+                hi = s.start;               // nothing left here: the switch that started this piece, earlier
+                --j;
+                continue;
+            }
+            int d = static_cast<int>(g.path.size()) - 1;
+            if (d > j) {
+                std::vector<Seg> piece;
+                for (int i = j + 1; i <= d; ++i) piece.push_back(std::move(g.path[static_cast<size_t>(i)]));
+                dropCpsFrom(j + 1);
+                while (static_cast<int>(g.path.size()) > j + 1) g.path.pop_back();
+                g.path.back().later.push_back(std::move(piece));
+            }
+            E.j = j;
+            E.start = s.start;
+            E.held = s.held;
+            E.hi = hi;
+            E.tries = 0;
+            E.budget = std::clamp(kPortalTries * n, kPortalTries, 400);
+            log::info("[bot] mode change at tick {}: {} earlier - {} ticks to try before tick {}", E.tick,
+                      s.held ? "letting go" : "holding", n, hi);
+            ++g.serial;
+            pickNext();
+            return true;
+        }
+    }
+
+    // Stuck for a while at most 10 blocks after a mode change: the way into it is tried first (see the top of the
+    // file). Returns true if the next try is picked.
+    bool portalStart(int d) {
+        if (g.sinceBest < kPortalStuck || d < 0) return false;
+        float spot = g.markX;
+        if (std::fabs(spot - g.portal.checkedX) <= 30.f) return false;            // (looked at this spot already)
+        if (deathX(g.path[static_cast<size_t>(d)]) < spot - 60.f) return false;  // (this try did not get there)
+        g.portal.checkedX = spot;
+        float atX = 0.f;
+        int P = findModeChange(spot, atX);
+        if (P < 0) return false;
+        int k = d;                                  // the piece the mode change is in: the latest switch before it
+        while (k > 0 && g.path[static_cast<size_t>(k)].start >= P) --k;
+        auto& E = g.portal;
+        E.on = true;
+        E.tick = P;
+        E.lo = std::max(1, P - static_cast<int>(std::lround(kPortalBack * g.tps)));
+        E.spot = spot;
+        E.steps = E.total = 0;
+        ++g.portalEps;
+        log::info("[bot] {} tries without a block further, {:.1f} blocks after a mode change (tick {}) - the way into "
+                  "it is tried first", g.sinceBest, (spot - atX) / 30.f, P);
+        return portalLevel(k, P);
+    }
+
+    // A try ended while the way into a mode change is tried. Returns true if it picked the next try itself.
+    bool portalStep(int d) {
+        auto& E = g.portal;
+        if (g.runX > E.spot + 30.f) {               // got past the spot: the search goes on from here as usual
+            portalEnd(true);
+            return false;
+        }
+        int j = E.j;
+        if (j >= static_cast<int>(g.path.size()) || g.path[static_cast<size_t>(j)].start != E.start ||
+            g.path[static_cast<size_t>(j)].held != E.held) {
+            portalEnd(false);                       // (the search left that piece: everything after it was tried)
+            return false;
+        }
+        ++E.total;
+        Seg const& s = g.path[static_cast<size_t>(j)];
+        bool left = false;                          // switches before the portal still to try there
+        for (size_t i = s.next; i < s.cands.size(); ++i) {
+            int c = s.cands[i];
+            if (c < E.lo || c >= E.hi) break;       // (they come first, see portalLevel)
+            if (!triedSwitch(s, c)) {
+                left = true;
+                break;
+            }
+        }
+        bool gained = d == j + 1 && deathX(g.path[static_cast<size_t>(d)]) > deathX(s) + kGainX;
+        if (++E.tries < E.budget && (left || d > j + 1 || gained)) return false;   // on as usual after piece j
+        int hi = s.start;                           // next: the switch that started piece j, earlier
+        return portalLevel(j - 1, hi);
+    }
+
     void startCanon();
+    void startPrune();
 
     // the search reached the end of the level: the way is put together from its segments
     void found() {
@@ -908,8 +1119,9 @@ namespace {
                   g.tps, g.fin.size(), g.runs, since(g.t0), g.badTotal, g.covered);
         std::vector<Seg>().swap(g.path);
         g.seen.release();
+        g.portal.on = false;
         ++g.serial;
-        startCanon();
+        startPrune();
     }
 
     void searchEnded(End kind, int e) {
@@ -951,10 +1163,100 @@ namespace {
         }
         buildCands(top);
         ++g.serial;
-        if (backOff(d, kind, e)) return;
-        if (g.sinceBest >= kStuckTries && jumpBack()) return;
+        // stuck after a mode change (v2.0.1): the way into it first (see portalStart)
+        if (g.portal.on ? portalStep(d) : portalStart(d)) return;
+        if (!g.portal.on) {
+            if (backOff(d, kind, e)) return;
+            if (g.sinceBest >= kStuckTries && jumpBack()) return;
+        }
         deferIfNoGain();
         pickNext();
+    }
+
+    // ---------- found: leave out the clicks that change nothing (v2.0.1) ----------
+    // Two switches next to each other are left out together - a press and its release, or a release and the press
+    // after it (one long hold instead of two): one click less either way. The last switch alone only if it is a
+    // press held to the end. That only stays if the way without them comes back to exactly the same state after
+    // them (within 2 s of level time) or reaches the end - a click that is needed is never taken away.
+    void nextPrune() {
+        size_t n = g.fin.size();
+        while (g.pruneK < n && since(g.pruneT0) <= kPruneSeconds) {
+            size_t k = g.pruneK;
+            bool pair = k + 1 < n;
+            if (!pair && !g.fin[k].held) break;            // (a last release alone: no click less)
+            g.sw.clear();
+            for (size_t i = 0; i < n; ++i)
+                if (i != k && !(pair && i == k + 1)) g.sw.push_back(g.fin[i]);
+            g.from = g.fin[k].tick;                         // the first tick that is different
+            if (pair) {
+                g.minConv = g.fin[k + 1].tick;              // from here on the inputs are the same again
+                g.maxTick = g.minConv + g.tps * 2;
+            } else {
+                g.minConv = INT_MAX;                        // (only the end counts)
+                g.maxTick = g.finEnd + g.tps;
+            }
+            g.needLoad = true;
+            return;
+        }
+        log::info("[bot] {} needless clicks left out ({} tries, {:.1f}s) - {} switches left", g.pRemoved, g.pRuns,
+                  since(g.pruneT0), g.fin.size());
+        g.finPruned = g.fin;
+        startCanon();
+    }
+    void startPrune() {
+        g.phase = Phase::Prune;
+        g.pruneK = 0;
+        g.pRemoved = g.pRuns = 0;
+        g.pruneT0 = Clock::now();
+        ++g.serial;
+        nextPrune();
+    }
+    void pruneEnded(End kind, int e) {
+        if (kind == End::Bad) {
+            badCheckpoint();
+            return;
+        }
+        if (e < g.from && kind != End::Done) {
+            if (g.loadCp >= 0) {
+                badCheckpoint();
+                return;
+            }
+            ++g.pruneK;                                 // the way itself does not repeat here: these clicks stay
+            nextPrune();
+            return;
+        }
+        ++g.pRuns;
+        if (kind == End::Converged || kind == End::Done) {
+            size_t k = g.pruneK;
+            bool pair = k + 1 < g.fin.size();
+            int a = g.from, b = kind == End::Done ? e + 1 : e;
+            if (kind == End::Done) {
+                g.finEnd = e;
+                size_t n = static_cast<size_t>(b);
+                g.finSig.resize(n, 0);
+                g.finQSig.resize(n, 0);
+                g.finTrack.resize(n);
+            }
+            // the ticks that changed are the ones of this try now
+            for (int t = a; t < b && t - a < static_cast<int>(g.buf.sig.size()); ++t) {
+                if (t < 0 || t >= static_cast<int>(g.finSig.size())) continue;
+                size_t i = static_cast<size_t>(t - a);
+                g.finSig[t] = g.buf.sig[i];
+                g.finQSig[t] = g.buf.qsig[i];
+                g.finTrack[t] = g.buf.track[i];
+            }
+            int endT = g.finEnd;
+            dropCpsIf([&](Cp const& c) { return (c.tick > a && c.tick < b) || c.tick > endT; });
+            g.fin.erase(g.fin.begin() + static_cast<std::ptrdiff_t>(k),
+                        g.fin.begin() + static_cast<std::ptrdiff_t>(k + (pair ? 2 : 1)));
+            while (!g.fin.empty() && g.fin.back().tick > g.finEnd) g.fin.pop_back();   // (after the end)
+            ++g.pRemoved;
+            ++g.serial;
+            // (pruneK stays: the switch that comes next now is tried together with the one after it)
+        } else {
+            ++g.pruneK;                                 // needed: they stay
+        }
+        nextPrune();
     }
 
     // ---------- found: press earlier / let go later (canon) ----------
@@ -977,28 +1279,32 @@ namespace {
             inputs.push_back(in);
         }
         track.resize(static_cast<size_t>(std::max(0, endTick)) + 1);
-        int runs = g.runs, tps = g.tps, moved = g.cMoved;
+        int runs = g.runs, tps = g.tps;
+        int moved = g.verifyTry == 0 ? g.cMoved : 0, pruned = g.verifyTry < 2 ? g.pRemoved : 0;
         float secs = since(g.t0);
         releaseHeld();
         clearAll();                        // the checkpoints go before the level restarts
         std::string res = counter::adoptBotReplay(inputs, track, tps);
         g.msg = fmt::format("Found a way: {} presses, {} tries, {:.0f}s{} - {}", presses, runs, secs,
                             verified ? "" : " (not confirmed from the start)", res);
-        log::info("[bot] adopted at {} TPS: {} presses, {} switches moved, {} tries, {:.1f}s, checked from the start: "
-                  "{} - {}", tps, presses, moved, runs, secs, verified ? "yes" : "no", res);
+        log::info("[bot] adopted at {} TPS: {} presses ({} needless clicks left out), {} switches moved, {} tries, "
+                  "{:.1f}s, checked from the start: {} - {}", tps, presses, pruned, moved, runs, secs,
+                  verified ? "yes" : "no", res);
         Notification::create(g.msg.c_str(), NotificationIcon::Success, 4.f)->show();
         FMODAudioEngine::sharedEngine()->playEffect(std::string("ding_9.wav"_spr), 1.f, 1.f, 1.f);
     }
 
+    // the way checked from the start: 0 = with the moved switches, 1 = without the needless clicks (not moved),
+    // 2 = as the search found it
     void setupVerify() {
-        g.sw = g.verifyTry == 0 ? g.fin : g.finFirst;
+        g.sw = g.verifyTry == 0 ? g.fin : g.verifyTry == 1 ? g.finPruned : g.finFirst;
         g.from = 0;
         g.minConv = g.maxTick = INT_MAX;
         g.needLoad = true;
     }
     void startVerify() {
         g.phase = Phase::Verify;
-        g.verifyTry = g.cMoved > 0 ? 0 : 1;
+        g.verifyTry = g.cMoved > 0 ? 0 : g.pRemoved > 0 ? 1 : 2;
         log::info("[bot] {} of {} switches moved ({} tries) - checking the way from the start", g.cMoved,
                   g.fin.size(), g.cRuns);
         ++g.serial;
@@ -1056,6 +1362,7 @@ namespace {
             // checkpoints inside the changed ticks are not on the way any more
             int endT = g.finEnd;
             dropCpsIf([&](Cp const& c) { return (c.tick > a && c.tick < b) || c.tick > endT; });
+            while (!g.fin.empty() && g.fin.back().tick > g.finEnd) g.fin.pop_back();   // (after the end)
             ++g.cMoved;
             ++g.serial;
         }
@@ -1138,9 +1445,10 @@ namespace {
             return;
         }
         log::info("[bot] the way {} did not reach the end from the start (lost at tick {})",
-                  g.verifyTry == 0 ? "with the moved switches" : "as found", e);
-        if (g.verifyTry == 0) {
-            g.verifyTry = 1;
+                  g.verifyTry == 0 ? "with the moved switches"
+                                   : g.verifyTry == 1 ? "without the needless clicks" : "as found", e);
+        if (g.verifyTry < 2) {
+            g.verifyTry = g.verifyTry == 0 && g.pRemoved > 0 ? 1 : 2;
             setupVerify();
             return;
         }
@@ -1164,12 +1472,23 @@ namespace {
         }
         if (since(g.logT) < 5.f) return;
         g.logT = Clock::now();
+        // since the last line: ms per load (the level reset of a try), ticks per try
+        double msLoad = g.loadN > 0 ? g.loadSum / g.loadN : 0.0;
+        double perTry = g.tickN > 0 ? static_cast<double>(g.tickSum) / g.tickN : 0.0;
+        g.loadSum = 0.0;
+        g.loadN = 0;
+        g.tickSum = 0;
+        g.tickN = 0;
         if (g.phase == Phase::Search) {
-            log::info("[bot] {} tries ({:.0f}/s), now {:.0f}% best {:.0f}%, depth {}, {} checkpoints, {} stopped "
-                      "early, {} put aside, {} dead ends, {} back further, {} let go earlier, {} went differently "
-                      "({} cut), {} states{}", g.runs, g.rate, pctOf(g.runX), pctOf(g.bestX), g.path.size(),
-                      g.cps.size(), g.covered, g.deferred, g.deadEnds, g.jumps, g.backoffs, g.reanchors, g.cuts,
+            log::info("[bot] {} tries ({:.0f}/s, {:.1f} ms per load, {:.0f} ticks per try), now {:.0f}% best {:.0f}%, "
+                      "depth {}, {} checkpoints, {} stopped early, {} put aside, {} dead ends, {} back further, {} let "
+                      "go earlier, {} mode changes ({} got past), {} went differently ({} cut), {} states{}", g.runs,
+                      g.rate, msLoad, perTry, pctOf(g.runX), pctOf(g.bestX), g.path.size(), g.cps.size(), g.covered,
+                      g.deferred, g.deadEnds, g.jumps, g.backoffs, g.portalEps, g.portalWins, g.reanchors, g.cuts,
                       g.seen.used, g.fullMode ? ", every tick" : "");
+        } else if (g.phase == Phase::Prune) {
+            log::info("[bot] leaving out needless clicks: {} / {} ({} left out, {} tries, {:.1f} ms per load)",
+                      g.pruneK, g.fin.size(), g.pRemoved, g.pRuns, msLoad);
         } else if (g.phase == Phase::Canon) {
             log::info("[bot] moving switches: {} / {} ({} moved, {} tries)", g.canonK, g.fin.size(), g.cMoved, g.cRuns);
         }
@@ -1239,8 +1558,8 @@ namespace {
         g.buf.sig.push_back(r.sig);
         g.buf.qsig.push_back(r.qsig);
         g.buf.track.push_back(botTick(r));
-        if (g.phase == Phase::Canon) {
-            // back on the found way: the moved switch works
+        if (g.phase == Phase::Canon || g.phase == Phase::Prune) {
+            // back on the found way: the moved switch works / the clicks left out were not needed
             if (f >= g.minConv && f < static_cast<int>(g.finSig.size())) {
                 bool same = g.check == 0 ? r.sig == g.finSig[f] : r.qsig == g.finQSig[f];
                 if (same) {
@@ -1264,6 +1583,8 @@ namespace {
 
 bool searching() { return g.on; }
 bool busy() { return g.on && (g.needLoad || g.runOver); }
+bool loadPending() { return g.on && g.needLoad; }
+double loadMs() { return g.loadEma; }
 bool injecting() { return g.injecting; }
 bool holdAttempts() { return g.on || g.ownReset; }
 bool restartPending() { return g.restartAfter; }
@@ -1294,6 +1615,12 @@ std::string start() {
     g.runs = g.badCps = g.goodCps = g.badTotal = g.lost = g.covered = 0;
     g.backoffs = 0;
     g.cMoved = g.cRuns = 0;
+    g.pRemoved = g.pRuns = 0;
+    g.portal = decltype(g.portal){};
+    g.portalEps = g.portalWins = 0;
+    g.loadEma = g.loadSum = 0.0;
+    g.loadN = g.tickN = 0;
+    g.tickSum = 0;
     g.bestX = g.runX = 0.f;
     g.rate = 0.f;
     g.rateRuns = 0;
@@ -1465,7 +1792,7 @@ void update(PlayLayer* pl) {
             g.nextCpTick = top.start;
             g.minConv = g.maxTick = INT_MAX;
             beginRun(pl, pickCpSearch());
-        } else if (g.phase == Phase::Canon) {
+        } else if (g.phase == Phase::Canon || g.phase == Phase::Prune) {
             beginRun(pl, pickCpFinal(g.from));
         } else {
             beginRun(pl, -1);
@@ -1477,7 +1804,10 @@ void update(PlayLayer* pl) {
         End k = g.endKind;
         int e = g.runEnd;
         g.endKind = End::None;
+        g.tickSum += std::max(0, e - g.loadTick);
+        ++g.tickN;
         if (g.phase == Phase::Search) searchEnded(k, e);
+        else if (g.phase == Phase::Prune) pruneEnded(k, e);
         else if (g.phase == Phase::Canon) canonEnded(k, e);
         else verifyEnded(k, e);
         if (g.on) progressLog();
@@ -1561,6 +1891,9 @@ void onLevelExit() {
 std::string statusText() {
     if (!g.on) return g.msg;
     int secs = static_cast<int>(since(g.t0));
+    if (g.phase == Phase::Prune)
+        return fmt::format("Pathfinder v2: way found - leaving out needless clicks {}/{} ({} out)  {}s", g.pruneK,
+                           g.fin.size(), g.pRemoved, secs);
     if (g.phase == Phase::Canon)
         return fmt::format("Pathfinder v2: way found - pressing earlier / letting go later {}/{}  {}s", g.canonK,
                            g.fin.size(), secs);

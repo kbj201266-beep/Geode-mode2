@@ -31,20 +31,20 @@ namespace {
     }
     // the color of a window's band; a window in a gap of the band list gets the nearest band's color (before:
     // white - counted rings like 1.352 showed white when no switched-on band covered them)
-    ccColor3B colorFor(int w, float exact = -1.f) {
+    ccColor3B colorFor(int w, double exact = -1.0) {
         auto& c = Cfg::get();
-        return rgb(c.bandColor(c.colorBandFor(w, exact)));
+        return rgb(c.bandColor(c.colorBandFor(w, static_cast<float>(exact))));
     }
     // the window in frames (counted at the "Frames counted at" TPS) with the decimals set in Counter Settings;
     // whole frames stay a plain number
     // Always with the decimals set (3 -> "11.000", like NaN's counter). A window counted in whole frames only (CBF
     // Count off, or no decimals measured) gets a "~" behind it, like NaN's "11.000~": it is not measured between
     // frames.
-    std::string windowText(int w, float exact, bool isFree = false) {
+    std::string windowText(int w, double exact, bool isFree = false) {
         auto& c = Cfg::get();
         if (isFree) return "25+";                        // free input (Count every click)
-        if (exact > 0.001f) return Cfg::num(c.toFrames(exact), c.decFrames);
-        std::string s = Cfg::num(c.toFrames(static_cast<float>(w)), c.decFrames);
+        if (exact > 0.001) return Cfg::num(c.framesOf(exact), c.decFrames);
+        std::string s = Cfg::num(c.framesOf(static_cast<double>(w)), c.decFrames);
         if (c.decFrames > 0) s += "~";
         return s;
     }
@@ -242,9 +242,9 @@ namespace {
         g_lastVersion = counter::version();
         auto& c = all[idx];
         auto& cfg = Cfg::get();
-        float tps = cfg.windowTps();       // the replay's TPS (its windows are in its ticks)
+        double tps = cfg.windowTps();      // the replay's TPS (its windows are in its ticks)
         // length in game ticks: with decimals when they were measured (CBF windows), else whole frames
-        float len = c.exact > 0.001f ? c.exact : static_cast<float>(std::max(1, c.window));
+        double len = c.exact > 0.001 ? c.exact : static_cast<double>(std::max(1, c.window));
         std::string text;
         auto m = multiText(c);
         if (!m.empty()) text += m + "\n";
@@ -256,13 +256,13 @@ namespace {
             // 25+ frames: a free input, any refresh rate hits it
             text += "free input";
         } else {
-            text += Cfg::num(len * 1000.f / tps, cfg.decMs) + " ms\n";
+            text += Cfg::num(len * 1000.0 / tps, cfg.decMs) + " ms\n";
             text += Cfg::num(tps / len, cfg.decHz) + " Hz";
         }
         // how far the input may be early / late (only with decimals)
-        if (c.exact > 0.001f && c.earlyEdge >= 0.f && c.lateEdge >= 0.f && cfg.decFrames > 0)
-            text += "\n-" + Cfg::num(cfg.toFrames(c.earlyEdge), cfg.decFrames) + " / +" +
-                    Cfg::num(cfg.toFrames(c.lateEdge), cfg.decFrames);
+        if (c.exact > 0.001 && c.earlyEdge >= 0.0 && c.lateEdge >= 0.0 && cfg.decFrames > 0)
+            text += "\n-" + Cfg::num(cfg.framesOf(c.earlyEdge), cfg.decFrames) + " / +" +
+                    Cfg::num(cfg.framesOf(c.lateEdge), cfg.decFrames);
         g_last->setString(text.c_str());
         g_last->setColor(colorFor(c.window, c.exact));
     }
@@ -390,15 +390,15 @@ namespace {
 
         std::vector<int> counts(cfg.bands.size(), 0);
         int total = 0, shown = 0, avgN = 0;
-        float sum = 0.f;
-        auto add = [&](int w, float exact, bool isFree) {
+        double sum = 0.0;
+        auto add = [&](int w, double exact, bool isFree) {
             ++shown;
             // the average in frames (with decimals when known); free inputs (25+) have no real size: left out
             if (!isFree) {
-                sum += cfg.toFrames(exact > 0.001f ? exact : static_cast<float>(w));
+                sum += cfg.framesOf(exact > 0.001 ? exact : static_cast<double>(w));
                 ++avgN;
             }
-            int b = cfg.colorBandFor(w, exact);         // the same band as the ring's color
+            int b = cfg.colorBandFor(w, static_cast<float>(exact));     // the same band as the ring's color
 
             if (b >= 0 && b < static_cast<int>(counts.size())) ++counts[b];
         };
@@ -410,9 +410,9 @@ namespace {
             if (r.relFrame >= 0 && !relFree) ++total;
             if (counting) {                 // while counting: every window finished so far
                 if (r.counted && !pressFree)
-                    add(r.window(), r.shown() ? counter::cbf(r.exactWindow()) : -1.f, !r.shown());
+                    add(r.window(), r.shown() ? counter::cbf(r.exactWindow()) : -1.0, !r.shown());
                 if (r.relCounted && r.relFrame >= 0 && !relFree)
-                    add(r.relWindow(), r.relShown() ? counter::cbf(r.exactRelWindow()) : -1.f, !r.relShown());
+                    add(r.relWindow(), r.relShown() ? counter::cbf(r.exactRelWindow()) : -1.0, !r.relShown());
             }
         }
         if (!counting) {                    // while playing: only what you have reached in this attempt
@@ -429,7 +429,7 @@ namespace {
         char buf[48];
         std::snprintf(buf, sizeof buf, "%.2f%%", total ? 100.f * shown / total : 0.f);
         g_statPct->setString(buf);
-        g_statAvg->setString(Cfg::num(avgN ? sum / avgN : 0.f, std::max(cfg.decFrames, 1)).c_str());
+        g_statAvg->setString(Cfg::num(avgN ? sum / avgN : 0.0, std::max(cfg.decFrames, 1)).c_str());
     }
 
     // ---- while counting: trial paths + status text ----

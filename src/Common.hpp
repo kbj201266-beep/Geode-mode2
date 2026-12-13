@@ -307,7 +307,7 @@ namespace bot {
     void onUpdateStart();                        // a game update of the search burst starts now (its first tick)
     void beforeStep(GJBaseGameLayer*);           // once per physics step while searching
     void onReset(PlayLayer*);                    // after every level reset / checkpoint load
-    bool onDeath(PlayLayer*, GameObject*);       // true = the death is the bot's (swallowed)
+    bool onDeath(PlayLayer*, PlayerObject*, GameObject*);   // true = the death is the bot's (swallowed)
     bool onEnd();                                // end of the level reached: true = swallowed (the try won)
     void update(PlayLayer*);                     // next try / found / restart after Stop
     void draw(PlayLayer*);                       // the way being tried, as a line in the level

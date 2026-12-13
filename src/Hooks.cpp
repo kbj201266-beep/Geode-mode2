@@ -274,7 +274,7 @@ class $modify(KtPlayLayer, PlayLayer) {
             kt::path::onSimDeath(obj);
             return;
         }
-        if (kt::bot::onDeath(this, obj)) return;     // Pathfinder v2: one of its tries ended
+        if (kt::bot::onDeath(this, player, obj)) return;     // Pathfinder v2: one of its tries ended
 
         // counting that is not really running must never act like noclip
         if (kt::counter::isCounting() && g_ready != this)
@@ -530,10 +530,13 @@ class $modify(KtBaseLayer, GJBaseGameLayer) {
     static std::chrono::milliseconds burstBudget() {
         return kt::ui::isOpen() ? std::chrono::milliseconds(20) : std::chrono::milliseconds(70);
     }
-    // Pathfinder v2's work per drawn frame (v2.0.1): 25 ms - about 30 drawn frames per second (before: 70 ms like
-    // the counter, ~14 per second - it looked laggy); 16 ms while the menu is open
-    static std::chrono::milliseconds botBudget() {
-        return kt::ui::isOpen() ? std::chrono::milliseconds(16) : std::chrono::milliseconds(25);
+    // Pathfinder v2's work per drawn frame: 25 ms (v2.0.1, ~30 drawn frames per second) - but v2.0.2: always room
+    // for one whole try. In big levels one load (the level reset) alone takes 50-90 ms; with 25 ms a try was split
+    // over two frames (the load in one, its ticks in the next) and every try paid for two drawn frames. Now a frame
+    // is as long as one load plus 25 ms of ticks (at most 110 ms). 16 ms while the menu is open.
+    static std::chrono::duration<double, std::milli> botBudget() {
+        if (kt::ui::isOpen()) return std::chrono::duration<double, std::milli>(16.0);
+        return std::chrono::duration<double, std::milli>(std::clamp(kt::bot::loadMs() + 25.0, 25.0, 110.0));
     }
 
     // the TPS you set (Physical TPS), never below 240

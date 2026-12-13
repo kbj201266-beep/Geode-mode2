@@ -2,7 +2,10 @@
 // green / red preview lines - stays as it is, see Path.cpp.)
 //
 // How it searches:
-//  - A way is a list of switches of player 1's button: press at tick a, let go at tick b, press at c ...
+//  - A way is a list of switches of the button: press at tick a, let go at tick b, press at c ... In 2-player
+//    levels (v2.0.2) there are two buttons - player 1's and player 2's (it moves player 2 in the dual parts) - and
+//    a switch is a press or release of either one. The switches of the player who died are tried first (the other
+//    player's can not save him); player 2's button only reaches the game while there is a player 2.
 //  - It lets the level run. Where a try dies, the fix is almost always right before the death, so it tries the
 //    switch from the tick of the death BACKWARDS (the latest first): a press where it was not holding, a release
 //    where it was.
@@ -11,8 +14,10 @@
 //    further is followed up right away. Before, every switch was followed up at once with all of its own
 //    switches - in a wave thousands of tries around one spot, it looked stuck.
 //  - Back when it can't go forward (v2.0.0): when no switch after a piece of the way gets further, the switch
-//    before that piece tries its next tick first ("come back and find another way"). After 250 tries without
-//    getting a block further it goes back at least 3 blocks before the spot, every time in a row twice as far.
+//    before that piece tries its next tick first ("come back and find another way"). After 150 tries without
+//    getting a block further it goes back 3 blocks before the spot, every time in a row 3 blocks more, at most 15
+//    (v2.0.2 - before it went twice as far every time, up to 130 blocks back: "it goes to strange places"). If
+//    that finds nothing better within 120 tries, it comes back to the spot where it was stuck and goes on there.
 //    Nothing is thrown away: what was put aside is tried afterwards (the one that got furthest first), and
 //    only when every way on from a piece loses is that piece given up (a depth-first search, in a better order).
 //  - Flying (ship, wave, UFO, swing), v1.10.19: when going down after a release dies and going up there (the
@@ -29,7 +34,9 @@
 //    release only matters for the ship / wave / robot / dash orbs / on the ground... In the air one tick right
 //    before the landing stands for all the others. Ticks where something happens (a pad, a portal, landing,
 //    taking off) are always tried. If that finds nothing at all, it starts over trying every tick.
-//  - Above 240 TPS every (TPS / 240)-th tick is tried first, the ticks between them afterwards.
+//  - Every 2nd tick is tried first (above 240 TPS every (TPS / 120)-th), the ticks between them afterwards
+//    (v2.0.2: before only above 240 TPS) - a way through is mostly several ticks wide, so it is found with about
+//    half the tries.
 //  - It remembers every state a try went through (tick, button, position, speed, y speed, mode, gravity,
 //    size...). A try that reaches one of them stops right there - from there it would only repeat what another
 //    try already does. Most tries are only a few ticks long that way.
@@ -52,10 +59,12 @@
 //  - Speed (v2.0.1): the work per drawn frame is sized for ~30 drawn frames per second (before: 70 ms per frame,
 //    ~14 per second - it looked laggy), and a try's load (the level reset, the slow part in big levels) only
 //    starts when it still fits into the frame (Hooks.cpp, botBurst). The log shows ms per load and ticks per try.
+//    v2.0.2: in big levels one load alone takes 50-90 ms - a frame is then made long enough for one whole try
+//    (its load and its ticks) instead of splitting it over two frames.
 //  - It runs at your TPS (Physical TPS): another TPS has slightly other physics, so it finds another way.
 //  - The way is saved as a new replay "<level> bot" (its clicks and its whole path, one point per tick) and the
 //    replay bot (Playback) plays it right away. It can be counted like any replay.
-// Not for platformer levels and 2-player levels (the bot has one button).
+// Not for platformer levels. 2-player levels work since v2.0.2 (two buttons, see above).
 #include "Common.hpp"
 #include "PlayerState.hpp"
 #include <algorithm>
@@ -84,10 +93,13 @@ namespace {
     constexpr float kNoSpot = -1e9f;
     // forward first: a switch "got further" when its try died at least this much (units) after the one before
     constexpr float kGainX = 3.f;
-    // back further: this many tries without getting a block further = stuck. It goes back kJumpBase units (3
-    // blocks) before the spot, every time in a row twice as far.
-    constexpr int kStuckTries = 250;
+    // back further (v2.0.2): this many tries without getting a block further = stuck. It goes back kJumpBase units
+    // (3 blocks) before the spot, every time in a row kJumpBase more, at most kJumpMax (15 blocks). Nothing better
+    // within kJumpBudget tries: back to where it was stuck.
+    constexpr int kStuckTries = 150;
     constexpr float kJumpBase = 90.f;
+    constexpr float kJumpMax = 450.f;
+    constexpr int kJumpBudget = 120;
     // after a mode change (v2.0.1, see portalStart)
     constexpr int kPortalStuck = 60;          // tries without a block further before it looks for a mode change
     constexpr int kPortalTries = 40;          // tries per switch before the portal (on average, 400 at most)
@@ -107,9 +119,12 @@ namespace {
         uint64_t qsig = 0;     // the same with positions / y speed rounded a little ("the same state")
         Snap p[2];
         uint32_t fl = 0;       // flags of both players (mode, ground, gravity...) - to spot events
-        uint8_t rel = 0;       // 1 = a press can change something here, 2 = a release can
+        // 1 = a press of button 1 can change something here, 2 = a release can; 4 / 8 = the same for button 2
+        // (2-player levels: player 2's button)
+        uint8_t rel = 0;
     };
-    struct Sw { int tick = 0; bool held = false; };
+    // a switch: at `tick` the button (p1: player 1's, else player 2's - 2-player levels) is pressed / let go
+    struct Sw { int tick = 0; bool held = false; bool p1 = true; };
 
     struct Cp {
         int tick = 0;
@@ -120,12 +135,13 @@ namespace {
         int run = 0;                          // the try that took it
     };
 
-    // One piece of the way: from the tick of its switch on, the button is held (or not)
+    // One piece of the way: from the tick of its switch on, the buttons are held (or not)
     struct Seg {
         int start = 0;                        // tick of the switch (the input happens at the start of this tick)
-        bool held = false;
+        uint8_t btn = 0;                      // buttons held from then on: 1 = button 1, 2 = button 2 (2-player)
         int end = -1;                         // tick its own run died / stopped, -1 = not run yet
-        std::vector<int> cands;               // ticks to try for the switch after it, in order
+        // the switches to try after it, in order: tick * 2 + button (0 = button 1, 1 = button 2), see candTick
+        std::vector<int> cands;
         size_t next = 0;
         std::vector<TickRec> rec;             // ticks start .. end of its own run
         int kids = 0;                         // switches after it that were run
@@ -135,7 +151,11 @@ namespace {
         // one segment or several in a row. They are tried once its own switches are used up (see pickNext).
         std::vector<std::vector<Seg>> later;
         bool deadEnd = false;                 // it was put aside as a dead end once (see pickNext)
+        int mark = 0;                         // first piece put aside by "back further" number `mark` (jumpBack)
+        bool dieP2 = false;                   // 2-player: its run ended with player 2's death (its switches first)
     };
+    int candTick(int c) { return c >> 1; }
+    uint8_t candBit(int c) { return static_cast<uint8_t>(1u << (c & 1)); }
 
     // ticks of one canon / verify run
     struct Buf {
@@ -235,7 +255,12 @@ namespace {
         int shift = 0;                        // our tick = the game's tick counter + shift
         bool alignNext = false;               // the first step after a checkpoint load is the checkpoint's tick
         int nextTick = 0, tick = 0, segIdx = 0;
-        bool held = false, injecting = false;
+        // the buttons (1 = button 1, 2 = button 2): `want` = as the way says, `btn` = as the game has them. In
+        // 2-player levels button 2 only reaches the game while there is a player 2 (see effBtn).
+        uint8_t want = 0, btn = 0;
+        bool injecting = false;
+        bool two = false;                     // a 2-player level: two buttons
+        bool deadP2 = false;                  // the try ended with player 2's death
         int validateLeft = 0;
         int nextCpTick = INT_MAX;
         float stallX = -1e9f;
@@ -259,6 +284,18 @@ namespace {
         int sinceBest = 0;                    // tries since then without getting a block further
         float bestMark = 0.f, jumpDist = kJumpBase;
         float bestX = 0.f;
+        // ---- v2.0.2: back further, and back to the spot (see jumpBack / jumpStep) ----
+        struct Jump {
+            bool on = false;
+            int k = 0, start = 0;             // the piece the way was put aside at: index, start tick, buttons
+            uint8_t btn = 0;
+            int id = 0;                       // `mark` of the piece put aside
+            float spot = 0.f;                 // where the tries were stuck
+            int tries = 0;
+        } jump;
+        int jumpSerial = 0, jumpWins = 0, jumpReturns = 0;
+        double cpMsSum = 0.0;                 // how long taking a checkpoint takes (the log shows it)
+        int cpMsN = 0;
         // ---- v2.0.1 ----
         // leaving out needless clicks (prune)
         size_t pruneK = 0;
@@ -271,7 +308,7 @@ namespace {
             int tick = 0, lo = 0, hi = 0;     // the first tick of the new mode; the switches tried: lo .. hi - 1
             float spot = 0.f;                 // where the tries die
             int j = 0, start = 0;             // the piece of the way whose switches are tried: index, start tick
-            bool held = false;
+            uint8_t btn = 0;
             int tries = 0, budget = 0, steps = 0, total = 0;
             float checkedX = -1e9f;           // the spot looked at last (not again for the same spot)
         } portal;
@@ -374,16 +411,28 @@ namespace {
         takeSnap(p1, r.p[0]);
         if (p2) takeSnap(p2, r.p[1]);
         r.fl = flagsOf(p1) | (p2 ? (flagsOf(p2) << 16) : 0u);
-        r.rel = static_cast<uint8_t>(relOf(p1) | (p2 ? relOf(p2) : 0));
+        // one button moves both players; 2-player levels: button 2 moves player 2
+        if (g.two) r.rel = static_cast<uint8_t>(relOf(p1) | (p2 ? relOf(p2) << 2 : 0));
+        else r.rel = static_cast<uint8_t>(relOf(p1) | (p2 ? relOf(p2) : 0));
         return r;
     }
     // something happened between two ticks (mode / gravity / ground changed, a pad or orb, landing): the tick
-    // before it is always worth a try
+    // before it is always worth a try (2-player levels: for the button of the player it happened to)
     void markEvent(TickRec& prev, TickRec const& now) {
-        bool ev = prev.fl != now.fl;
-        for (int j = 0; j < 2 && !ev; ++j)
-            if (prev.p[j].ok && now.p[j].ok && std::fabs(prev.p[j].yv - now.p[j].yv) > 1.0) ev = true;
-        if (ev) prev.rel |= 3;
+        if (!g.two) {
+            bool ev = prev.fl != now.fl;
+            for (int j = 0; j < 2 && !ev; ++j)
+                if (prev.p[j].ok && now.p[j].ok && std::fabs(prev.p[j].yv - now.p[j].yv) > 1.0) ev = true;
+            if (ev) prev.rel |= 3;
+            return;
+        }
+        bool dualChange = prev.p[1].ok != now.p[1].ok;
+        bool ev[2] = {(prev.fl & 0xFFFFu) != (now.fl & 0xFFFFu) || dualChange,
+                      (prev.fl >> 16) != (now.fl >> 16) || dualChange};
+        for (int j = 0; j < 2; ++j)
+            if (!ev[j] && prev.p[j].ok && now.p[j].ok && std::fabs(prev.p[j].yv - now.p[j].yv) > 1.0) ev[j] = true;
+        if (ev[0]) prev.rel |= 3;
+        if (ev[1] && prev.p[1].ok) prev.rel |= 0xC;   // (the last tick of a dual part: let go of button 2 there)
     }
     // player 1's game mode for "after a mode change" (portalStart): ship, UFO, ball, wave, robot, spider, swing
     // (none of them = cube), mini, two players, and gravity - except in the ball, the spider and the swing, where a
@@ -406,11 +455,37 @@ namespace {
         }
         return b;
     }
-    // "this state at tick t, the button was `prev` before the tick and is `want` from now on" - a fresh press
+    // "this state at tick t, the buttons were `prev` before the tick and are `want` from now on" - a fresh press
     // (an orb, a cube jump) is not the same as a button that was already held
-    uint64_t key(int t, bool prev, bool want, TickRec const& r) {
+    uint64_t key(int t, uint8_t prev, uint8_t want, TickRec const& r) {
         uint64_t s = g.fullMode ? r.sig : r.qsig;
-        return mix(mix(s, static_cast<uint32_t>(t)), 0xB0B0u + (prev ? 2u : 0u) + (want ? 1u : 0u));
+        return mix(mix(s, static_cast<uint32_t>(t)), 0xB0B0u + prev * 4u + want);
+    }
+    // the buttons as the game gets them. 2-player levels: button 2 only while there is a player 2 - it is let go
+    // when a dual part ends (and pressed again when the next one starts, if the way still holds it)
+    uint8_t effBtn(uint8_t want, bool dual) {
+        return static_cast<uint8_t>(want & (g.two ? (dual ? 3u : 1u) : 1u));
+    }
+    // one button changes: `want` after the switch
+    uint8_t applySw(uint8_t want, Sw const& s) {
+        uint8_t b = s.p1 ? 1 : 2;
+        return static_cast<uint8_t>(s.held ? (want | b) : (want & ~b));
+    }
+    // the switch that starts piece i (i >= 1) of the way: its button (1 / 2) and if it is a press
+    uint8_t swBit(int i) {
+        return static_cast<uint8_t>(g.path[static_cast<size_t>(i)].btn ^ g.path[static_cast<size_t>(i - 1)].btn);
+    }
+    bool isPress(int i) { return (g.path[static_cast<size_t>(i)].btn & swBit(i)) != 0; }
+    Sw swOf(int i) {
+        uint8_t b = swBit(i);
+        return Sw{g.path[static_cast<size_t>(i)].start, (g.path[static_cast<size_t>(i)].btn & b) != 0, b != 2};
+    }
+    // the buttons before the first tick of piece i (the piece before it)
+    uint8_t btnBefore(int i) { return i > 0 ? g.path[static_cast<size_t>(i - 1)].btn : 0; }
+    // switches in the order of their ticks (moving a switch can pass one of the other button)
+    std::vector<Sw> byTick(std::vector<Sw> v) {
+        std::stable_sort(v.begin(), v.end(), [](Sw const& a, Sw const& b) { return a.tick < b.tick; });
+        return v;
     }
 
     // ---------- checkpoints ----------
@@ -472,9 +547,12 @@ namespace {
         }
         return best;
     }
-    // only taken while the button is up: after the load the button is up too, nothing to restore
+    // only taken while the buttons are up (as the game has them): after the load they are up too
     void takeCp(PlayLayer* pl, int f, int owner, bool dual) {
+        auto t0 = Clock::now();
         auto cp = pl->createCheckpoint();
+        g.cpMsSum += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        ++g.cpMsN;
         if (!cp) return;
         cp->retain();
         Cp c;
@@ -496,6 +574,7 @@ namespace {
         g.finFirst.clear();
         g.finPruned.clear();
         g.portal.on = false;
+        g.jump.on = false;
         std::vector<uint64_t>().swap(g.finSig);
         std::vector<uint64_t>().swap(g.finQSig);
         std::vector<counter::BotTick>().swap(g.finTrack);
@@ -505,19 +584,21 @@ namespace {
         g.sw.clear();
         g.on = false;
         g.needLoad = g.runOver = g.expectReset = g.injecting = g.alignNext = false;
-        g.held = false;
+        g.btn = g.want = 0;
         ++g.serial;
         if (g.node) g.node->clear();
     }
 
     // a held button is let go before the bot stops (it never stays pressed)
     void releaseHeld() {
-        if (!g.held) return;
-        g.held = false;
+        uint8_t b = g.btn;
+        g.btn = g.want = 0;
+        if (!b) return;
         auto pl = PlayLayer::get();
         if (!pl || pl != g.owner) return;
         g.injecting = true;
-        pl->handleButton(false, 1, true);
+        if (b & 1) pl->handleButton(false, 1, true);
+        if (b & 2) pl->handleButton(false, 1, false);
         g.injecting = false;
     }
 
@@ -541,9 +622,13 @@ namespace {
     void beginRun(PlayLayer* pl, int cp) {
         g.loadCp = cp;
         g.loadTick = cp >= 0 ? g.cps[cp].tick : 0;
+        // the buttons as the way has them at the load (a checkpoint is only taken while the game has them up - in
+        // 2-player levels button 2 can still be held by the way outside a dual part, see effBtn)
         g.swIdx = 0;
-        while (g.swIdx < g.sw.size() && g.sw[g.swIdx].tick < g.loadTick) ++g.swIdx;
-        g.held = false;
+        g.want = 0;
+        while (g.swIdx < g.sw.size() && g.sw[g.swIdx].tick < g.loadTick) g.want = applySw(g.want, g.sw[g.swIdx++]);
+        g.btn = 0;
+        g.deadP2 = false;
         g.segIdx = 0;
         if (g.phase == Phase::Search) {
             while (g.segIdx + 1 < static_cast<int>(g.path.size()) && g.path[g.segIdx + 1].start <= g.loadTick)
@@ -672,35 +757,45 @@ namespace {
             else seg.rec.push_back(r);
             if (k > 0) markEvent(seg.rec[k - 1], seg.rec[k]);
         }
-        if (f >= g.nextCpPre && !g.held && cpTickOk()) {
+        if (f >= g.nextCpPre && g.btn == 0 && cpTickOk()) {
             g.nextCpPre = f + g.cpEvery;
             takeCp(pl, f, g.segIdx, dual);
         }
     }
 
     // ---------- search ----------
-    // The ticks to try for the switch after segment s, latest first: where a switch can change something, the
-    // last tick before such a stretch, and every tick with an event. Above 240 TPS a coarse pass comes first.
+    // The switches to try after segment s, latest first: where a switch can change something, the last tick
+    // before such a stretch, and every tick with an event. A coarse pass (every 2nd tick at 240 TPS) comes first,
+    // the ticks between them afterwards. 2-player levels: the button of the player who died first (the other
+    // player's switches can not save him), player 2's button only where there is a player 2.
     void buildCands(Seg& s) {
         s.cands.clear();
         s.next = 0;
         int lo = s.start + 1, hi = s.end;
         if (hi < lo) return;
-        uint8_t bit = s.held ? 2 : 1;
-        auto relevant = [&](int t) {
-            size_t i = static_cast<size_t>(t - s.start);
-            return g.fullMode || (i < s.rec.size() && (s.rec[i].rel & bit) != 0);
-        };
+        int buttons = g.two ? 2 : 1;
+        int firstB = (g.two && s.dieP2) ? 1 : 0;
         std::vector<int> fine;
-        for (int t = hi; t >= lo; --t) {
-            bool rel = relevant(t);
-            bool rep = !rel && t + 1 <= hi && relevant(t + 1);
-            if (!rel && !rep) continue;
-            bool coarse = g.stride <= 1 || rep || ((hi - t) % g.stride) == 0;
-            if (coarse) s.cands.push_back(t);
-            else fine.push_back(t);
+        for (int n = 0; n < buttons; ++n) {
+            int b = n == 0 ? firstB : 1 - firstB;
+            bool held = ((s.btn >> b) & 1) != 0;
+            uint8_t bit = static_cast<uint8_t>((held ? 2 : 1) << (2 * b));
+            auto relevant = [&](int t) {
+                size_t i = static_cast<size_t>(t - s.start);
+                if (b == 1 && (i >= s.rec.size() || !s.rec[i].p[1].ok)) return false;
+                return g.fullMode || (i < s.rec.size() && (s.rec[i].rel & bit) != 0);
+            };
+            fine.clear();
+            for (int t = hi; t >= lo; --t) {
+                bool rel = relevant(t);
+                bool rep = !rel && t + 1 <= hi && relevant(t + 1);
+                if (!rel && !rep) continue;
+                bool coarse = g.stride <= 1 || rep || ((hi - t) % g.stride) == 0;
+                if (coarse) s.cands.push_back(t * 2 + b);
+                else fine.push_back(t * 2 + b);
+            }
+            s.cands.insert(s.cands.end(), fine.begin(), fine.end());
         }
-        s.cands.insert(s.cands.end(), fine.begin(), fine.end());
     }
 
     float deathX(Seg const& s) { return s.rec.empty() ? 0.f : s.rec.back().p[0].x; }
@@ -743,12 +838,14 @@ namespace {
             Seg& top = g.path.back();
             while (top.next < top.cands.size()) {
                 int c = top.cands[top.next++];
-                size_t i = static_cast<size_t>(c - top.start);
-                if (i >= top.rec.size()) continue;
-                if (g.seen.has(key(c, top.held, !top.held, top.rec[i]))) continue;     // tried already
+                int t = candTick(c);
+                uint8_t to = static_cast<uint8_t>(top.btn ^ candBit(c));
+                size_t i = static_cast<size_t>(t - top.start);
+                if (t <= top.start || i >= top.rec.size()) continue;
+                if (g.seen.has(key(t, top.btn, to, top.rec[i]))) continue;     // tried already
                 Seg child;
-                child.start = c;
-                child.held = !top.held;
+                child.start = t;
+                child.btn = to;
                 ++top.kids;
                 g.path.push_back(std::move(child));     // (top is not used after this)
                 g.needLoad = true;
@@ -777,6 +874,9 @@ namespace {
                 top.later.erase(top.later.begin() + static_cast<std::ptrdiff_t>(pick));
                 top.backX = kNoSpot;
                 if (piece.empty()) continue;
+                // (the spot "back further" left comes back here anyway: that one is over)
+                if (g.jump.on && piece.front().mark == g.jump.id) g.jump.on = false;
+                piece.front().mark = 0;
                 bool notRun = piece.back().end < 0;
                 for (auto& s : piece) g.path.push_back(std::move(s));     // (top is not used after this)
                 ++g.serial;
@@ -809,7 +909,7 @@ namespace {
     // pieces after it are gone, and that piece's switches are tried again (states tried before are skipped).
     // Before, the checkpoint was thrown away and the try loaded an earlier one, again and again - at last from the
     // level start - or, from the level start, the switch was simply given up.
-    void truncateAt(int e) {
+    void truncateAt(int e, bool p2Died) {
         int d = static_cast<int>(g.path.size()) - 1;
         if (d < 1) {                    // (never: nothing comes before the first piece)
             g.needLoad = true;
@@ -832,10 +932,11 @@ namespace {
         s.backX = kNoSpot;
         s.kids = 0;
         s.deadEnd = false;
+        s.dieP2 = p2Died;
         for (size_t i = 0; i < s.rec.size(); ++i) {
             int t = s.start + static_cast<int>(i);
-            bool prev = (i == 0 && j > 0) ? !s.held : s.held;
-            g.seen.add(key(t, prev, s.held, s.rec[i]));
+            uint8_t prev = (i == 0 && j > 0) ? btnBefore(j) : s.btn;
+            g.seen.add(key(t, prev, s.btn, s.rec[i]));
         }
         buildCands(s);
         g.markX = 0.f;                  // (the search starts again from a spot further back: not "stuck")
@@ -844,35 +945,94 @@ namespace {
         pickNext();
     }
 
+    // the pieces of the way from j on are put aside at piece j - 1 (with everything they still have to try; they
+    // come back later, see pickNext)
+    void putAsideFrom(int j) {
+        int d = static_cast<int>(g.path.size()) - 1;
+        if (j < 1 || j > d) return;
+        std::vector<Seg> piece;
+        for (int i = j; i <= d; ++i) piece.push_back(std::move(g.path[static_cast<size_t>(i)]));
+        dropCpsFrom(j);
+        while (static_cast<int>(g.path.size()) > j) g.path.pop_back();
+        g.path.back().later.push_back(std::move(piece));
+        ++g.serial;
+    }
+
     // Back further (see the top of the file): kStuckTries tries without getting a block further. The newest pieces
     // of the way - from the latest switch at least jumpDist before the spot on - are put aside at the piece before
-    // them (they come back later, see pickNext), and that piece tries its next tick. Every jump in a row without a
-    // new best goes twice as far back. Returns true if it went back (the next try is already picked).
+    // them, and that piece tries its next tick. Every jump in a row without a new best goes kJumpBase further back,
+    // at most kJumpMax (v2.0.2 - before: twice as far every time, up to 130 blocks back), and never more than
+    // twice kJumpMax. If that finds nothing better within kJumpBudget tries, it comes back to the spot (jumpStep).
+    // Returns true if it went back (the next try is already picked).
     bool jumpBack() {
         int d = static_cast<int>(g.path.size()) - 1;
         g.sinceBest = 0;                // (nothing to go back to: look again after the next tries)
         if (d < 1) return false;
-        float spot = deathX(g.path[static_cast<size_t>(d)]);
+        float spot = std::max(g.markX, deathX(g.path[static_cast<size_t>(d)]));     // (the furthest it got lately)
+        float dist = g.jumpDist;
+        g.jumpDist = std::min(g.jumpDist + kJumpBase, kJumpMax);
         for (int k = d - 1; k >= 0; --k) {
             float sx = startX(g.path[static_cast<size_t>(k + 1)]);
-            if (sx > spot - g.jumpDist) continue;
+            if (sx > spot - dist) continue;
+            if (sx < spot - 2.f * kJumpMax) break;          // (not that far: it would search somewhere else)
             Seg const& s = g.path[static_cast<size_t>(k)];
             if (s.next >= s.cands.size()) continue;        // nothing left to try there
-            std::vector<Seg> piece;
-            for (int i = k + 1; i <= d; ++i) piece.push_back(std::move(g.path[static_cast<size_t>(i)]));
-            dropCpsFrom(k + 1);
-            while (static_cast<int>(g.path.size()) > k + 1) g.path.pop_back();
-            g.path.back().later.push_back(std::move(piece));
+            auto& J = g.jump;
+            J.on = true;
+            J.k = k;
+            J.start = s.start;
+            J.btn = s.btn;
+            J.id = ++g.jumpSerial;
+            J.spot = spot;
+            J.tries = 0;
+            g.path[static_cast<size_t>(k + 1)].mark = J.id;
+            putAsideFrom(k + 1);
             ++g.jumps;
             log::info("[bot] no block further in {} tries - going back {:.1f} blocks to try another way",
                       kStuckTries, (spot - sx) / 30.f);
-            g.jumpDist = std::min(g.jumpDist * 2.f, 1e7f);
             g.markX = 0.f;
-            ++g.serial;
             pickNext();
             return true;
         }
         return false;
+    }
+
+    // A try ended while "back further" runs: past the spot = it found a better way, done. Nothing better within
+    // kJumpBudget tries: the way back to the spot comes back and the search goes on there (what it tried further
+    // back is put aside, nothing is lost). Returns true if it picked the next try itself.
+    bool jumpStep() {
+        auto& J = g.jump;
+        if (g.runX > J.spot + 30.f) {
+            J.on = false;
+            ++g.jumpWins;
+            log::info("[bot] going back found a way past the spot");
+            return false;
+        }
+        int k = J.k;
+        if (k >= static_cast<int>(g.path.size()) || g.path[static_cast<size_t>(k)].start != J.start ||
+            g.path[static_cast<size_t>(k)].btn != J.btn) {
+            J.on = false;                               // (the search left that piece: all of it was tried)
+            return false;
+        }
+        if (++J.tries < kJumpBudget) return false;
+        J.on = false;
+        auto& L = g.path[static_cast<size_t>(k)].later;
+        auto it = std::find_if(L.begin(), L.end(),
+                               [&](std::vector<Seg> const& p) { return !p.empty() && p.front().mark == J.id; });
+        if (it == L.end()) return false;
+        std::vector<Seg> piece = std::move(*it);
+        L.erase(it);
+        putAsideFrom(k + 1);                            // what it tried further back
+        piece.front().mark = 0;
+        for (auto& s : piece) g.path.push_back(std::move(s));
+        g.markX = J.spot;
+        g.sinceBest = 0;
+        ++g.jumpReturns;
+        ++g.serial;
+        log::info("[bot] going back found nothing better in {} tries - back to the spot where it was stuck",
+                  kJumpBudget);
+        pickNext();
+        return true;
     }
 
     // Forward first (see the top of the file): the newest piece did not get further than the piece before it. It
@@ -885,6 +1045,25 @@ namespace {
         if (deathX(top) > deathX(g.path[static_cast<size_t>(d - 1)]) + kGainX) return;   // it got further: go on
         ++g.deferred;
         putAsideTop();
+    }
+
+    // the switch c (see buildCands) after piece s was tried already (or can not be tried there)
+    bool triedSwitch(Seg const& s, int c) {
+        int t = candTick(c);
+        if (t <= s.start) return true;
+        size_t i = static_cast<size_t>(t - s.start);
+        return i >= s.rec.size() || g.seen.has(key(t, s.btn, static_cast<uint8_t>(s.btn ^ candBit(c)), s.rec[i]));
+    }
+    // the switches of piece s at ticks lo .. hi - 1 (of the buttons in `bits`) that were not tried yet come first,
+    // the latest first, one tick after the other (the coarse pass is skipped for them). Returns how many.
+    int frontWindow(Seg& s, int lo, int hi, uint8_t bits) {
+        auto first = s.cands.begin() + static_cast<std::ptrdiff_t>(std::min(s.next, s.cands.size()));
+        auto mid = std::stable_partition(first, s.cands.end(), [&](int c) {
+            int t = candTick(c);
+            return t >= lo && t < hi && (candBit(c) & bits) != 0 && !triedSwitch(s, c);
+        });
+        std::sort(first, mid, [](int a, int b) { return a > b; });
+        return static_cast<int>(mid - first);
     }
 
     // Back-off for flying (v1.10.19, see the top of the file). Called when the run of the newest segment ended.
@@ -900,7 +1079,7 @@ namespace {
         if (g.fullMode || d < 2) return false;
         Seg& top = g.path[d];
         // a piece after a release ended while a back-off runs at its parent: if it got past the spot, done
-        if (!top.held) {
+        if (!isPress(d)) {
             Seg& up = g.path[d - 1];
             if (up.backX > kNoSpot / 2 && deathX(top) > up.backX + kSameSpotX) {
                 up.backX = kNoSpot;
@@ -910,9 +1089,13 @@ namespace {
         }
         Seg& rel = g.path[d - 1];
         Seg& up = g.path[d - 2];
-        if (rel.held || rel.kids != 1 || rel.end < 0 || rel.rec.empty() || top.rec.empty()) return false;
+        uint8_t bit = swBit(d);                     // (2-player: the release and the press of the same button)
+        if (isPress(d - 1) || swBit(d - 1) != bit || rel.kids != 1 || rel.end < 0 || rel.rec.empty() ||
+            top.rec.empty())
+            return false;
         if (kind != End::Dead) return false;                                  // (joined another try: no news)
-        if (((rel.rec.back().fl | top.rec.back().fl) & kFlyMask) == 0) return false;     // not flying
+        uint32_t fly = g.two ? (bit == 1 ? kFlyMask : kFlyMask << 16) : (kFlyMask | kFlyMask << 16);
+        if (((rel.rec.back().fl | top.rec.back().fl) & fly) == 0) return false;     // not flying
         bool running = up.backX > kNoSpot / 2;
         float spot = running ? up.backX : deathX(rel);
         bool same = deathX(top) <= spot + kSameSpotX && deathX(rel) <= spot + kSameSpotX &&
@@ -926,9 +1109,12 @@ namespace {
         }
         if (!running) up.backX = spot;
         ++g.backoffs;
+        int relStart = rel.start;
         failTop();                                   // the press: dead at the spot
         putAsideTop();                               // `rel`, with everything it still has to try
-        pickNext();                                  // `up`'s next tick: the release 1 tick earlier
+        // `up`'s next tick: the release 1 tick earlier (also between the coarse ticks, see buildCands)
+        frontWindow(up, up.start + 1, relStart, bit);
+        pickNext();
         return true;
     }
 
@@ -974,13 +1160,6 @@ namespace {
                   E.total);
     }
 
-    // the switch at tick c after piece s was tried already (or can not be tried there)
-    bool triedSwitch(Seg const& s, int c) {
-        if (c <= s.start) return true;
-        size_t i = static_cast<size_t>(c - s.start);
-        return i >= s.rec.size() || g.seen.has(key(c, s.held, !s.held, s.rec[i]));
-    }
-
     // Piece j of the way: its switches from E.lo to hi - 1 come first, the latest first (hi = the portal, or the
     // switch after it on the way - that one earlier), and the pieces after it are put aside (they come back later,
     // see pickNext). None left there: the piece before it, with its switch as the new hi. Returns true if the next
@@ -994,32 +1173,21 @@ namespace {
             }
             ++E.steps;
             Seg& s = g.path[static_cast<size_t>(j)];
-            auto first = s.cands.begin() + static_cast<std::ptrdiff_t>(std::min(s.next, s.cands.size()));
-            auto mid = std::stable_partition(first, s.cands.end(),
-                                             [&](int c) { return c >= E.lo && c < hi && !triedSwitch(s, c); });
-            std::sort(first, mid, [](int a, int b) { return a > b; });
-            int n = static_cast<int>(mid - first);
+            int n = frontWindow(s, E.lo, hi, 3);
             if (n == 0) {
                 hi = s.start;               // nothing left here: the switch that started this piece, earlier
                 --j;
                 continue;
             }
-            int d = static_cast<int>(g.path.size()) - 1;
-            if (d > j) {
-                std::vector<Seg> piece;
-                for (int i = j + 1; i <= d; ++i) piece.push_back(std::move(g.path[static_cast<size_t>(i)]));
-                dropCpsFrom(j + 1);
-                while (static_cast<int>(g.path.size()) > j + 1) g.path.pop_back();
-                g.path.back().later.push_back(std::move(piece));
-            }
+            putAsideFrom(j + 1);
             E.j = j;
             E.start = s.start;
-            E.held = s.held;
+            E.btn = s.btn;
             E.hi = hi;
             E.tries = 0;
             E.budget = std::clamp(kPortalTries * n, kPortalTries, 400);
-            log::info("[bot] mode change at tick {}: {} earlier - {} ticks to try before tick {}", E.tick,
-                      s.held ? "letting go" : "holding", n, hi);
+            log::info("[bot] mode change at tick {}: the switches before it earlier - {} to try before tick {}", E.tick,
+                      n, hi);
             ++g.serial;
             pickNext();
             return true;
@@ -1060,7 +1228,7 @@ namespace {
         }
         int j = E.j;
         if (j >= static_cast<int>(g.path.size()) || g.path[static_cast<size_t>(j)].start != E.start ||
-            g.path[static_cast<size_t>(j)].held != E.held) {
+            g.path[static_cast<size_t>(j)].btn != E.btn) {
             portalEnd(false);                       // (the search left that piece: everything after it was tried)
             return false;
         }
@@ -1069,7 +1237,7 @@ namespace {
         bool left = false;                          // switches before the portal still to try there
         for (size_t i = s.next; i < s.cands.size(); ++i) {
             int c = s.cands[i];
-            if (c < E.lo || c >= E.hi) break;       // (they come first, see portalLevel)
+            if (candTick(c) < E.lo || candTick(c) >= E.hi) break;       // (they come first, see portalLevel)
             if (!triedSwitch(s, c)) {
                 left = true;
                 break;
@@ -1089,7 +1257,7 @@ namespace {
         int d = static_cast<int>(g.path.size()) - 1;
         int endTick = std::max(g.runEnd, g.path[d].start);
         g.fin.clear();
-        for (int i = 1; i <= d; ++i) g.fin.push_back(Sw{g.path[i].start, g.path[i].held});
+        for (int i = 1; i <= d; ++i) g.fin.push_back(swOf(i));
         g.finEnd = endTick;
         size_t n = static_cast<size_t>(endTick) + 1;
         g.finSig.assign(n, 0);
@@ -1147,49 +1315,78 @@ namespace {
         }
         int d = static_cast<int>(g.path.size()) - 1;
         auto& top = g.path[static_cast<size_t>(d)];
+        bool p2Died = g.two && kind == End::Dead && g.deadP2;      // (2-player: player 2's switches first)
         if (e < top.start) {
             // died on the way to its own switch: the way there went differently - it is cut where it died
-            truncateAt(e);
+            truncateAt(e, p2Died);
             return;
         }
         top.end = e;
+        top.dieP2 = p2Died;
         size_t len = static_cast<size_t>(e - top.start + 1);
         if (top.rec.size() > len) top.rec.resize(len);
         // its states are remembered: a later try that reaches one of them goes this way from there
         for (size_t i = 0; i < top.rec.size(); ++i) {
             int t = top.start + static_cast<int>(i);
-            bool prev = (i == 0 && d > 0) ? !top.held : top.held;
-            g.seen.add(key(t, prev, top.held, top.rec[i]));
+            uint8_t prev = (i == 0 && d > 0) ? btnBefore(d) : top.btn;
+            g.seen.add(key(t, prev, top.btn, top.rec[i]));
         }
         buildCands(top);
         ++g.serial;
+        // went back further (v2.0.2): found something better, or back to the spot where it was stuck
+        if (g.jump.on && jumpStep()) return;
         // stuck after a mode change (v2.0.1): the way into it first (see portalStart)
-        if (g.portal.on ? portalStep(d) : portalStart(d)) return;
+        if (g.portal.on ? portalStep(d) : (!g.jump.on && portalStart(d))) return;
         if (!g.portal.on) {
             if (backOff(d, kind, e)) return;
-            if (g.sinceBest >= kStuckTries && jumpBack()) return;
+            if (!g.jump.on && g.sinceBest >= kStuckTries && jumpBack()) return;
         }
         deferIfNoGain();
         pickNext();
     }
 
+    // switches after the end of the level are of no use. `done`: how many switches from the front were handled
+    // already - returns how many of those are left.
+    size_t trimFin(size_t done) {
+        size_t left = 0, w = 0;
+        for (size_t i = 0; i < g.fin.size(); ++i) {
+            if (g.fin[i].tick > g.finEnd) continue;
+            if (i < done) ++left;
+            g.fin[w++] = g.fin[i];
+        }
+        g.fin.resize(w);
+        return left;
+    }
+    // the next switch of the same button after switch k (-1 = none). fin keeps the switches of each button in the
+    // order of their ticks (moving one never passes another one of the same button).
+    int nextSame(size_t k) {
+        for (size_t i = k + 1; i < g.fin.size(); ++i)
+            if (g.fin[i].p1 == g.fin[k].p1) return static_cast<int>(i);
+        return -1;
+    }
+
     // ---------- found: leave out the clicks that change nothing (v2.0.1) ----------
-    // Two switches next to each other are left out together - a press and its release, or a release and the press
-    // after it (one long hold instead of two): one click less either way. The last switch alone only if it is a
-    // press held to the end. That only stays if the way without them comes back to exactly the same state after
-    // them (within 2 s of level time) or reaches the end - a click that is needed is never taken away.
+    // A switch and the next one of the same button are left out together - a press and its release, or a release
+    // and the press after it (one long hold instead of two): one click less either way. The last switch of a
+    // button alone only if it is a press held to the end. That only stays if the way without them comes back to
+    // exactly the same state after them (within 2 s of level time) or reaches the end - a click that is needed is
+    // never taken away.
     void nextPrune() {
         size_t n = g.fin.size();
         while (g.pruneK < n && since(g.pruneT0) <= kPruneSeconds) {
             size_t k = g.pruneK;
-            bool pair = k + 1 < n;
-            if (!pair && !g.fin[k].held) break;            // (a last release alone: no click less)
+            int k2 = nextSame(k);
+            if (k2 < 0 && !g.fin[k].held) {                 // (a last release alone: no click less)
+                ++g.pruneK;
+                continue;
+            }
             g.sw.clear();
             for (size_t i = 0; i < n; ++i)
-                if (i != k && !(pair && i == k + 1)) g.sw.push_back(g.fin[i]);
+                if (i != k && static_cast<int>(i) != k2) g.sw.push_back(g.fin[i]);
+            g.sw = byTick(std::move(g.sw));
             g.from = g.fin[k].tick;                         // the first tick that is different
-            if (pair) {
-                g.minConv = g.fin[k + 1].tick;              // from here on the inputs are the same again
+            if (k2 >= 0) {
+                g.minConv = g.fin[static_cast<size_t>(k2)].tick;     // from here on the inputs are the same again
                 g.maxTick = g.minConv + g.tps * 2;
             } else {
                 g.minConv = INT_MAX;                        // (only the end counts)
@@ -1228,7 +1425,7 @@ namespace {
         ++g.pRuns;
         if (kind == End::Converged || kind == End::Done) {
             size_t k = g.pruneK;
-            bool pair = k + 1 < g.fin.size();
+            int k2 = nextSame(k);
             int a = g.from, b = kind == End::Done ? e + 1 : e;
             if (kind == End::Done) {
                 g.finEnd = e;
@@ -1247,9 +1444,9 @@ namespace {
             }
             int endT = g.finEnd;
             dropCpsIf([&](Cp const& c) { return (c.tick > a && c.tick < b) || c.tick > endT; });
-            g.fin.erase(g.fin.begin() + static_cast<std::ptrdiff_t>(k),
-                        g.fin.begin() + static_cast<std::ptrdiff_t>(k + (pair ? 2 : 1)));
-            while (!g.fin.empty() && g.fin.back().tick > g.finEnd) g.fin.pop_back();   // (after the end)
+            if (k2 >= 0) g.fin.erase(g.fin.begin() + static_cast<std::ptrdiff_t>(k2));
+            g.fin.erase(g.fin.begin() + static_cast<std::ptrdiff_t>(k));
+            g.pruneK = trimFin(g.pruneK);                   // (after the end)
             ++g.pRemoved;
             ++g.serial;
             // (pruneK stays: the switch that comes next now is tried together with the one after it)
@@ -1261,24 +1458,31 @@ namespace {
 
     // ---------- found: press earlier / let go later (canon) ----------
     void adopt(std::vector<Sw> sws, std::vector<counter::BotTick> track, int endTick, bool verified) {
+        track.resize(static_cast<size_t>(std::max(0, endTick)) + 1);
+        sws = byTick(std::move(sws));
+        // the inputs exactly as the bot gave them to the game (2-player levels: button 2 only while there is a
+        // player 2, see effBtn), everything let go after the end
         std::vector<counter::Input> inputs;
         int presses = 0;
-        for (auto const& s : sws) {
-            counter::Input in;
-            in.frame = s.tick;
-            in.down = s.held;
-            in.p1 = true;
-            inputs.push_back(in);
-            if (s.held) ++presses;
+        uint8_t want = 0, eff = 0;
+        size_t k = 0;
+        for (int f = 0; f <= endTick + 1; ++f) {
+            while (k < sws.size() && sws[k].tick <= f) want = applySw(want, sws[k++]);
+            if (f > endTick) want = 0;
+            bool dual = static_cast<size_t>(f) < track.size() && track[static_cast<size_t>(f)].ok[1];
+            uint8_t now = effBtn(want, dual);
+            uint8_t ch = static_cast<uint8_t>(now ^ eff);
+            for (int b = 0; b < 2; ++b) {
+                if (!(ch & (1 << b))) continue;
+                counter::Input in;
+                in.frame = f;
+                in.down = (now & (1 << b)) != 0;
+                in.p1 = b == 0;
+                inputs.push_back(in);
+                if (in.down) ++presses;
+            }
+            eff = now;
         }
-        if (!sws.empty() && sws.back().held) {       // let go at the end
-            counter::Input in;
-            in.frame = endTick + 1;
-            in.down = false;
-            in.p1 = true;
-            inputs.push_back(in);
-        }
-        track.resize(static_cast<size_t>(std::max(0, endTick)) + 1);
         int runs = g.runs, tps = g.tps;
         int moved = g.verifyTry == 0 ? g.cMoved : 0, pruned = g.verifyTry < 2 ? g.pRemoved : 0;
         float secs = since(g.t0);
@@ -1297,7 +1501,7 @@ namespace {
     // the way checked from the start: 0 = with the moved switches, 1 = without the needless clicks (not moved),
     // 2 = as the search found it
     void setupVerify() {
-        g.sw = g.verifyTry == 0 ? g.fin : g.verifyTry == 1 ? g.finPruned : g.finFirst;
+        g.sw = byTick(g.verifyTry == 0 ? g.fin : g.verifyTry == 1 ? g.finPruned : g.finFirst);
         g.from = 0;
         g.minConv = g.maxTick = INT_MAX;
         g.needLoad = true;
@@ -1312,12 +1516,20 @@ namespace {
     }
 
     // switch canonK: how far it may move. A press moves earlier (not before the release before it), a release
-    // later (not after the next press).
+    // later (not after the next press) - of the same button (2-player levels: it may pass the other one's)
     void initSwitch() {
         auto const& s = g.fin[g.canonK];
+        int prevT = -1, nextT = -1;
+        for (size_t i = g.canonK; i-- > 0;)
+            if (g.fin[i].p1 == s.p1) {
+                prevT = g.fin[i].tick;
+                break;
+            }
+        int ns = nextSame(g.canonK);
+        if (ns >= 0) nextT = g.fin[static_cast<size_t>(ns)].tick;
         int lim;
-        if (s.held) lim = g.canonK > 0 ? g.fin[g.canonK - 1].tick + 1 : 1;
-        else lim = g.canonK + 1 < g.fin.size() ? g.fin[g.canonK + 1].tick - 1 : g.finEnd;
+        if (s.held) lim = prevT >= 0 ? prevT + 1 : 1;
+        else lim = nextT >= 0 ? nextT - 1 : g.finEnd;
         g.cDir = s.held ? -1 : 1;
         g.cOrig = s.tick;
         g.cMax = std::max(0, s.held ? s.tick - lim : lim - s.tick);
@@ -1342,6 +1554,7 @@ namespace {
     }
     // the switch is done: the furthest tick that worked is taken, the way's states there are the new ones
     void applySwitch() {
+        size_t done = g.canonK + 1;
         if (g.cGood > 0 && !g.good.sig.empty()) {
             g.fin[g.canonK].tick = g.cOrig + g.cDir * g.cGood;
             int a = g.good.from, b = g.good.conv;
@@ -1362,13 +1575,13 @@ namespace {
             // checkpoints inside the changed ticks are not on the way any more
             int endT = g.finEnd;
             dropCpsIf([&](Cp const& c) { return (c.tick > a && c.tick < b) || c.tick > endT; });
-            while (!g.fin.empty() && g.fin.back().tick > g.finEnd) g.fin.pop_back();   // (after the end)
+            done = trimFin(done);                           // (after the end)
             ++g.cMoved;
             ++g.serial;
         }
         g.cInit = false;
         g.good = Buf{};
-        ++g.canonK;
+        g.canonK = done;
     }
     void nextCanon() {
         while (true) {
@@ -1387,6 +1600,7 @@ namespace {
             int c = g.cOrig + g.cDir * s;
             g.sw = g.fin;
             g.sw[g.canonK].tick = c;
+            g.sw = byTick(std::move(g.sw));         // (2-player: it may pass a switch of the other button)
             g.from = std::min(c, g.cOrig);          // the first tick that is different
             g.minConv = std::max(c, g.cOrig);       // from here on the inputs are the same again
             g.maxTick = g.minConv + g.tps * 4;      // no longer than 4 s of level time to come back to the way
@@ -1474,18 +1688,22 @@ namespace {
         g.logT = Clock::now();
         // since the last line: ms per load (the level reset of a try), ticks per try
         double msLoad = g.loadN > 0 ? g.loadSum / g.loadN : 0.0;
+        double msCp = g.cpMsN > 0 ? g.cpMsSum / g.cpMsN : 0.0;
         double perTry = g.tickN > 0 ? static_cast<double>(g.tickSum) / g.tickN : 0.0;
         g.loadSum = 0.0;
         g.loadN = 0;
+        g.cpMsSum = 0.0;
+        g.cpMsN = 0;
         g.tickSum = 0;
         g.tickN = 0;
         if (g.phase == Phase::Search) {
-            log::info("[bot] {} tries ({:.0f}/s, {:.1f} ms per load, {:.0f} ticks per try), now {:.0f}% best {:.0f}%, "
-                      "depth {}, {} checkpoints, {} stopped early, {} put aside, {} dead ends, {} back further, {} let "
-                      "go earlier, {} mode changes ({} got past), {} went differently ({} cut), {} states{}", g.runs,
-                      g.rate, msLoad, perTry, pctOf(g.runX), pctOf(g.bestX), g.path.size(), g.cps.size(), g.covered,
-                      g.deferred, g.deadEnds, g.jumps, g.backoffs, g.portalEps, g.portalWins, g.reanchors, g.cuts,
-                      g.seen.used, g.fullMode ? ", every tick" : "");
+            log::info("[bot] {} tries ({:.0f}/s, {:.1f} ms per load, {:.1f} ms per checkpoint, {:.0f} ticks per try), "
+                      "now {:.0f}% best {:.0f}%, depth {}, {} checkpoints, {} stopped early, {} put aside, {} dead ends, "
+                      "{} back further ({} back to the spot), {} let go earlier, {} mode changes ({} got past), {} went "
+                      "differently ({} cut), {} states{}", g.runs, g.rate, msLoad, msCp, perTry, pctOf(g.runX),
+                      pctOf(g.bestX), g.path.size(), g.cps.size(), g.covered, g.deferred, g.deadEnds, g.jumps,
+                      g.jumpReturns, g.backoffs, g.portalEps, g.portalWins, g.reanchors, g.cuts, g.seen.used,
+                      g.fullMode ? ", every tick" : "");
         } else if (g.phase == Phase::Prune) {
             log::info("[bot] leaving out needless clicks: {} / {} ({} left out, {} tries, {:.1f} ms per load)",
                       g.pruneK, g.fin.size(), g.pRemoved, g.pRuns, msLoad);
@@ -1511,7 +1729,7 @@ namespace {
     }
 
     // a tick of the try's own part. false = the try is over.
-    bool recordTick(PlayLayer* pl, int f, bool want, bool dual) {
+    bool recordTick(PlayLayer* pl, int f, uint8_t want, bool dual) {
         TickRec r = makeRec(pl, dual);
         float x = r.p[0].x;
         if (x > g.runX) g.runX = x;
@@ -1535,9 +1753,9 @@ namespace {
                 endRun(End::Dead, f);
                 return false;
             }
-            // checkpoints along its run (before the input of this tick, only while the button is up, only on the
+            // checkpoints along its run (before the input of this tick, only while the buttons are up, only on the
             // first tick of one of the game's updates)
-            if (f >= g.nextCpTick && !g.held && cpTickOk()) {
+            if (f >= g.nextCpTick && g.btn == 0 && cpTickOk()) {
                 g.nextCpTick = f + g.cpEvery;
                 takeCp(pl, f, d, dual);
             }
@@ -1595,8 +1813,6 @@ std::string start() {
     if (g.on) return "Already searching";
     if (counter::isCounting()) return "The window counter is counting - stop it first";
     if (pl->m_isPlatformer) return "Platformer levels are not supported";
-    if (pl->m_levelSettings && pl->m_levelSettings->m_twoPlayerMode)
-        return "2-player levels are not supported (the bot has one button)";
     if (!pl->m_player1) return "The level is not ready";
     counter::setMode(counter::Mode::Disabled);     // no recording / replay bot while it searches
     clearAll();
@@ -1608,7 +1824,11 @@ std::string start() {
     g.path.push_back(Seg{});
     double t = Cfg::get().currentTps();
     g.tps = std::isfinite(t) ? static_cast<int>(std::lround(std::clamp(t, 240.0, 1e9))) : 240;
-    g.stride = std::max(1, static_cast<int>(std::lround(g.tps / 240.0)));
+    // coarse pass: every 2nd tick at 240 TPS (about every 1/120 s), the ticks between them afterwards
+    g.stride = std::max(2, static_cast<int>(std::lround(g.tps / 120.0)));
+    g.two = pl->m_levelSettings && pl->m_levelSettings->m_twoPlayerMode;
+    g.btn = g.want = 0;
+    g.deadP2 = false;
     // a checkpoint every 1/5 s of level time while the button is up
     g.cpEvery = std::max(30, g.tps / 5);
     g.check = 0;
@@ -1640,13 +1860,19 @@ std::string start() {
     g.markX = g.bestMark = 0.f;
     g.sinceBest = 0;
     g.jumpDist = kJumpBase;
+    g.jump = decltype(g.jump){};
+    g.jumpSerial = g.jumpWins = g.jumpReturns = 0;
+    g.cpMsSum = 0.0;
+    g.cpMsN = 0;
     g.restartAfter = false;
     g.needLoad = true;
     g.t0 = g.rateT = g.logT = Clock::now();
     g.msg = "Searching";
     ++g.serial;
-    log::info("[bot] search started at {} TPS (progress step {:.3f})", g.tps, g.step0);
-    return "Pathfinder v2 searching at " + std::to_string(g.tps) + " TPS - close the menu and resume";
+    log::info("[bot] search started at {} TPS (progress step {:.3f}){}", g.tps, g.step0,
+              g.two ? ", 2 players: two buttons" : "");
+    return "Pathfinder v2 searching at " + std::to_string(g.tps) + " TPS" + (g.two ? " (2 players)" : "") +
+           " - close the menu and resume";
 }
 
 std::string stop() {
@@ -1708,9 +1934,9 @@ void beforeStep(GJBaseGameLayer* l) {
         }
     }
     bool dual = pl->m_gameState.m_isDualMode && pl->m_player2;
-    // the button for this tick
-    bool want = g.held;
-    while (g.swIdx < g.sw.size() && g.sw[g.swIdx].tick <= f) want = g.sw[g.swIdx++].held;
+    // the buttons for this tick (as the way has them)
+    while (g.swIdx < g.sw.size() && g.sw[g.swIdx].tick <= f) g.want = applySw(g.want, g.sw[g.swIdx++]);
+    uint8_t want = g.want;
 
     if (f < g.from && g.phase == Phase::Search) {
         // on the way to the switch being tried: compared with the recorded way (a different way is taken over)
@@ -1735,17 +1961,24 @@ void beforeStep(GJBaseGameLayer* l) {
     } else if (!recordTick(pl, f, want, dual)) {
         return;                                  // the try is over
     }
-    if (want != g.held) {
-        g.held = want;
+    // to the game: button 1 = player 1's (in 1-player levels it moves both players), button 2 = player 2's
+    uint8_t eff = effBtn(want, dual);
+    if (eff != g.btn) {
+        uint8_t ch = static_cast<uint8_t>(eff ^ g.btn);
+        g.btn = eff;
         g.injecting = true;
-        l->handleButton(want, 1, true);
+        if (ch & 1) l->handleButton((eff & 1) != 0, 1, true);
+        if (ch & 2) l->handleButton((eff & 2) != 0, 1, false);
         g.injecting = false;
     }
 }
 
-bool onDeath(PlayLayer* pl, GameObject*) {
+bool onDeath(PlayLayer* pl, PlayerObject* player, GameObject*) {
     if (!g.on || pl != g.owner) return false;
-    if (!g.needLoad && !g.runOver) endRun(End::Dead, g.tick);
+    if (!g.needLoad && !g.runOver) {
+        g.deadP2 = player && player == pl->m_player2 && player != pl->m_player1;
+        endRun(End::Dead, g.tick);
+    }
     return true;
 }
 
@@ -1769,7 +2002,7 @@ void update(PlayLayer* pl) {
     }
     if (!pl || pl != g.owner) {
         g.node = nullptr;            // it belonged to the other level
-        g.held = false;              // (that level's button, nothing to let go here)
+        g.btn = g.want = 0;          // (that level's buttons, nothing to let go here)
         stopSearch("Pathfinder v2 stopped - the level changed", false);
         return;
     }
@@ -1787,7 +2020,7 @@ void update(PlayLayer* pl) {
             top.cands.clear();
             top.next = 0;
             g.sw.clear();
-            for (int i = 1; i <= d; ++i) g.sw.push_back(Sw{g.path[i].start, g.path[i].held});
+            for (int i = 1; i <= d; ++i) g.sw.push_back(swOf(i));
             g.from = top.start;
             g.nextCpTick = top.start;
             g.minConv = g.maxTick = INT_MAX;
@@ -1858,7 +2091,7 @@ void draw(PlayLayer* pl) {
         if (sg.rec.empty()) continue;
         int last = sg.start + static_cast<int>(sg.rec.size()) - 1;
         int to = i < d ? std::min(g.path[i + 1].start, last) : last;
-        ccColor4F col = sg.held ? ccColor4F{0.3f, 1.f, 0.5f, 0.9f} : ccColor4F{0.35f, 0.75f, 1.f, 0.9f};
+        ccColor4F col = sg.btn != 0 ? ccColor4F{0.3f, 1.f, 0.5f, 0.9f} : ccColor4F{0.35f, 0.75f, 1.f, 0.9f};
         CCPoint prev;
         bool have = false;
         for (int t = sg.start; t <= to; t = (t == to || t + step <= to) ? t + step : to) {

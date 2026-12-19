@@ -314,7 +314,15 @@ class $modify(KtPlayLayer, PlayLayer) {
 
     void resetLevel() {
         kt::counter::onLoadCheckpoint(this, nullptr);   // filled in below if this respawn loads a checkpoint
-        PlayLayer::resetLevel();
+        if (botBurstNow()) {
+            // (v2.0.6) Pathfinder v2's time log: how much of a try's load is the game's own level reset
+            auto rt0 = std::chrono::steady_clock::now();
+            PlayLayer::resetLevel();
+            kt::bot::noteGameReset(
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - rt0).count());
+        } else {
+            PlayLayer::resetLevel();
+        }
         kt::hitbox::reset();
         kt::noclip::reset();
         kt::autoclick::reset();
@@ -332,6 +340,25 @@ class $modify(KtPlayLayer, PlayLayer) {
     void startMusic() {
         if (botBurstNow()) return;
         PlayLayer::startMusic();
+    }
+
+    // v2.0.5 - Pathfinder v2 much faster: while it searches, which objects are on screen (showing / hiding them,
+    // their colors, enter effects) is worked out ONCE per drawn frame (end of botBurst) instead of after every few
+    // ticks and every level reset of thousands of tries. That was a big part of each try in levels with lots of
+    // decoration. The collisions do not use it. The checks at the end (prune, middle, from the start) run with it
+    // as always, so the way that is kept is the game's own.
+    void updateVisibility(float dt) {
+        if (botBurstNow() && kt::bot::fastSearch()) return;
+        PlayLayer::updateVisibility(dt);
+    }
+    // the progress bar / info text: only what you see, nobody sees them inside a burst
+    void updateProgressbar() {
+        if (botBurstNow()) return;
+        PlayLayer::updateProgressbar();
+    }
+    void updateInfoLabel() {
+        if (botBurstNow()) return;
+        PlayLayer::updateInfoLabel();
     }
 
     // a practice checkpoint is placed: the bot recorder remembers the whole player with it
@@ -535,9 +562,12 @@ class $modify(KtBaseLayer, GJBaseGameLayer) {
     // for one whole try. In big levels one load (the level reset) alone takes 50-90 ms; with 25 ms a try was split
     // over two frames (the load in one, its ticks in the next) and every try paid for two drawn frames. Now a frame
     // is as long as one load plus 25 ms of ticks (at most 110 ms). 16 ms while the menu is open.
+    // v2.0.5: room for about 4 tries per drawn frame (at most 300 ms): every drawn frame of a big level costs time
+    // too (10-30 ms), and with one try per frame that was a big part of the search. The screen shows a few
+    // pictures per second while it searches; the Stop button still reacts.
     static std::chrono::duration<double, std::milli> botBudget() {
         if (kt::ui::isOpen()) return std::chrono::duration<double, std::milli>(16.0);
-        return std::chrono::duration<double, std::milli>(std::clamp(kt::bot::loadMs() + 25.0, 25.0, 110.0));
+        return std::chrono::duration<double, std::milli>(std::clamp(kt::bot::loadMs() * 4.0 + 40.0, 60.0, 300.0));
     }
 
     // the TPS you set (Physical TPS), never below 240
@@ -692,6 +722,8 @@ class $modify(KtBaseLayer, GJBaseGameLayer) {
             }
         }
         if (PlayLayer::get() != pl) return;
+        // (v2.0.5) the objects on screen, once for the frame that is drawn now (skipped inside the burst)
+        if (kt::bot::searching()) pl->updateVisibility(1.f / 60.f);
         trackAttempts(pl);                 // its tries are not your attempts
         kt::safe::check(pl);
         kt::hitbox::update(pl);

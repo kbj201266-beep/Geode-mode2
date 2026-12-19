@@ -403,7 +403,14 @@ bool probe(PlayLayer* pl, std::vector<ProbeJob> const& jobs, float dt, int maxTi
             r.ran = true;
             r.x = j.st->pos.x;
             int n = 0;
+            bool down = j.hold;
             while (n < maxTicks && !g_simDead) {
+                // (v2.0.5 / v2.0.8) more switches after the first one: the way on from there
+                if (n >= 0 && (n == j.flipAt || n == j.flip2 || n == j.flip3)) {
+                    down = !down;
+                    if (down) g_fake->pushButton(PlayerButton::Jump);
+                    else g_fake->releaseButton(PlayerButton::Jump);
+                }
                 g_fake->update(dt);
                 pl->checkCollisions(g_fake, dt, false);
                 takeSpeed(pl->m_player1, g_keep1);

@@ -75,7 +75,9 @@ namespace path {
     // Pathfinder v2 (v2.0.3): the dummy plays ahead for the bot - from a saved state of player 1, with the button
     // held (hold) or let go from then on - until it dies, gets to goalX or has run maxTicks ticks of dt each.
     // Far cheaper than a real try. false = nothing was run (no dummy / no time).
-    struct ProbeJob { PState const* st = nullptr; bool hold = false; };
+    // flipAt (v2.0.5): after this many ticks the dummy switches the button once more (-1 = never); flip2 / flip3
+    // (v2.0.8): a third / fourth switch after that many ticks (each later than the one before, -1 = none)
+    struct ProbeJob { PState const* st = nullptr; bool hold = false; int flipAt = -1; int flip2 = -1; int flip3 = -1; };
     struct ProbeResult { bool ran = false, dead = false, passed = false; int ticks = 0; float x = 0.f; };
     bool probe(PlayLayer*, std::vector<ProbeJob> const& jobs, float dt, int maxTicks, float goalX,
                std::vector<ProbeResult>& out, double budgetMs);
@@ -312,6 +314,8 @@ namespace bot {
     bool busy();                 // a try just ended / the next one must be loaded (no game step now)
     bool loadPending();          // the next try must be loaded now (a level reset)
     double loadMs();             // how long a load takes (ms, average of the last ones)
+    bool fastSearch();           // v2.0.5: the search itself runs (not the final checks): level not redrawn per tick
+    void noteGameReset(double ms);   // v2.0.6: how long the game's own level reset took (time log)
     bool injecting();            // the bot is pressing right now (not you)
     bool holdAttempts();         // its tries and its restart are not your attempts
     bool restartPending();       // the level restarts on the next frame (after Stop)

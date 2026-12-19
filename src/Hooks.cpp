@@ -599,8 +599,16 @@ class $modify(KtBaseLayer, GJBaseGameLayer) {
                             kt::counter::refineUnsupported(g_deltaScale);
                             g_forcedIdle = 0;
                         }
+                        // v2.0.4: ONE tick, never the normal 4-tick update. After a respawn the game often runs
+                        // no step for a moment; the normal update(1/60) here then ran 4 ticks at once as soon as
+                        // it moved again and jumped right over the split tick of a decimal run when the
+                        // checkpoint was close to the click (dense clicks). That broke the split, and after 5 of
+                        // those every decimal of the count was switched off ("all decimals 0").
                         if (bypass) tpsTick(tps);
-                        else GJBaseGameLayer::update(dt);
+                        else {
+                            m_extraDelta = 0.0;
+                            GJBaseGameLayer::update(static_cast<float>(tick));
+                        }
                     } else {
                         g_forcedIdle = 0;
                     }

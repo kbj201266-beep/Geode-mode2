@@ -261,6 +261,25 @@ namespace {
             text(std::to_string(m_page + 1) + "/" + std::to_string(pages()),
                  {m_c.x + 162.f * m_s, m_c.y - m_h / 2 + 20.f}, 0.3f * m_s, kText, m_rows, 0.5f);
 
+            // v2.0.4: three band lists - 1 (yours as it was), 2 CBF (NaN's CBF groups), 3 your own (starts empty)
+            {
+                auto& cfg = Cfg::get();
+                float sy = m_c.y + m_h / 2 - 16.f;
+                char const* names[] = {"Band 1", "2 CBF", "3 Mine"};
+                for (int k = 0; k < Cfg::kBandSets; ++k) {
+                    button(m_rowMenu, names[k], {m_c.x + (-178.f + k * 56.f) * m_s, sy},
+                           menu_selector(BandsPopup::onSet),
+                           cfg.bandSet == k ? "GJ_button_01.png" : "GJ_button_04.png", sw(52.f), k);
+                }
+                // Gradient off = every ring exactly its band's color (the same as this list)
+                text("Gradient", {m_c.x + 150.f * m_s, sy}, 0.26f * m_s, kMuted, m_rows, 1.f);
+                auto g = CCMenuItemToggler::createWithStandardSprites(this, menu_selector(BandsPopup::onGradient),
+                                                                     0.45f * m_s);
+                g->toggle(cfg.ringGradient);
+                g->setPosition({m_c.x + 168.f * m_s, sy});
+                m_rowMenu->addChild(g);
+            }
+
             float top = m_c.y + m_h / 2 - 60.f;
             int first = m_page * kPerPage;
             for (int row = 0; row < kPerPage; ++row) {
@@ -403,7 +422,29 @@ namespace {
             Cfg::get().sortBands();
             changed();
         }
+        void onSet(CCObject* s) {
+            int k = tagOf(s);
+            if (k == Cfg::get().bandSet) return;
+            Cfg::get().selectBandSet(k);
+            m_page = 0;
+            changed();
+        }
+        void onGradient(CCObject* s) {
+            // the toggler still shows the old state while its callback runs
+            Cfg::get().ringGradient = !static_cast<CCMenuItemToggler*>(s)->isToggled();
+            Cfg::get().save();
+        }
         void onReset(CCObject*) {
+            if (Cfg::get().bandSet == 2) {
+                createQuickPopup("Reset bands", "Empty Band 3 (your own list)?", "No", "Yes",
+                                 [this](FLAlertLayer*, bool yes) {
+                                     if (!yes) return;
+                                     Cfg::get().resetBands();
+                                     m_page = 0;
+                                     changed();
+                                 });
+                return;
+            }
             createQuickPopup("Reset bands", "Back to the 9 CBF bands: 0-1, 1-2 ... 10+?", "No", "Yes",
                              [this](FLAlertLayer*, bool yes) {
                                  if (!yes) return;

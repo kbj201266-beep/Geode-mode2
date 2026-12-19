@@ -225,7 +225,9 @@ namespace {
         size_t splitIdx = 0;
         bool splitBroken = false;            // the game did not split the tick as asked: result unknown
         bool splitMoving = true;             // the moved input's player moved in parts (not buffering), see Hooks.cpp
-        int refineFails = 0;                 // broken splits in this count (5 -> decimals switched off)
+        int refineFails = 0;                 // broken splits in this count (v2.0.4: only an edge stays whole)
+        int refineGood = 0;                  // decimal runs that worked in this count
+        int refRetry = 0;                    // reruns of the current decimal run after a broken split
         bool refineOff = false;
         float lastX = 0.f, tickDx = 0.f;     // player x before this tick, and how far it moved in one tick
         int lastXFrame = -1;
@@ -1250,6 +1252,7 @@ namespace {
         s.refPhase = 0;                    // first the far end of the frame (see refineResult)
         s.refMid = 1.0 - s.refEps;
         s.refIter = 0;
+        s.refRetry = 0;
         s.sideDied = false;
         return true;
     }
@@ -1293,6 +1296,8 @@ namespace {
     // double, and as many halvings as the decimals shown need - 12 for up to 3 decimals, like before.)
     void refineResult(bool ok) {
         double eps = s.refEps;
+        s.refRetry = 0;
+        ++s.refineGood;
         if (s.refPhase == 0) {
             if (ok) { finishEdge(1.0 - eps * 0.5); return; }
             s.refHi = 1.0 - eps;
@@ -1319,11 +1324,20 @@ namespace {
     }
 
     // the game did not split the tick as asked (time warp, another mod...): this edge stays whole frames
+    // v2.0.4: the same decimal run is first run again (up to 3 times: a broken split is nearly always one odd
+    // respawn). Before, 5 broken splits switched decimals off for the WHOLE count - every decimal was then
+    // missing ("all decimals 0"). Now only an edge that never splits stays whole frames, and decimals are only
+    // switched off when not one decimal run of the count worked after 12 broken ones.
     void refineAbort() {
+        if (s.refRetry < 3) {
+            ++s.refRetry;                    // nothing changes: the next trial is this run again
+            return;
+        }
+        s.refRetry = 0;
         fracOf(s.results[s.k], s.dir) = -1.0;
-        if (++s.refineFails >= 5 && !s.refineOff) {
+        if (++s.refineFails >= 12 && s.refineGood == 0 && !s.refineOff) {
             s.refineOff = true;
-            log::warn("[counter] decimal windows: the game did not split ticks as expected 5 times - whole frames "
+            log::warn("[counter] decimal windows: the game did not split ticks as expected 12 times - whole frames "
                       "only for the rest of this count");
         }
         nextSide();
@@ -1830,7 +1844,11 @@ StepPlan planStep(GJBaseGameLayer* l) {
         p.frame = f;
         p.tickDx = s.tickDx;
     } else {
-        // the run went past the split (should not happen): its result cannot be trusted
+        // the run went past the split (should not happen): its result cannot be trusted - the run is done again
+        // (refineAbort). Logged, so it never happens silently any more.
+        static int s_logged = 0;
+        if (s_logged++ < 5)
+            log::warn("[counter] decimal run went past its split tick (tick {} wanted, now {}) - run again", start, f);
         s.splitBroken = true;
     }
     return p;
@@ -2231,6 +2249,8 @@ std::string startCounting() {
     for (auto& in : s.macro) if (in.fix) s.canFix = true;
     s.glitches = 0;
     s.refineFails = 0;
+    s.refineGood = 0;
+    s.refRetry = 0;
     s.refineOff = false;
     s.convergedRuns = 0;
     s.ctrl.clear();

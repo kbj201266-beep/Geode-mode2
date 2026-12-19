@@ -292,6 +292,7 @@ namespace {
         float markX = 0.f;                    // furthest point since the last jump back / cut
         int sinceBest = 0;                    // tries since then without getting a block further
         float bestMark = 0.f, jumpDist = kJumpBase;
+        int jumpRow = 0;                      // v2.0.4: "back to the spot" in a row without a new best
         float bestX = 0.f;
         // ---- v2.0.2: back further, and back to the spot (see jumpBack / jumpStep) ----
         struct Jump {
@@ -833,9 +834,8 @@ namespace {
     // v2.0.3 - the Pathfinder plays ahead. A try died at tick e: before its switches are tried for real (a level
     // reset each), the dummy (the green / red Pathfinder, Path.cpp) plays the ones of the last 0.5 s - each from
     // player 1's exact state at that tick, with the button switched from there on. The switches that get past the
-    // spot where the try died make a window from the EARLIEST to the LATEST of them; the one in the MIDDLE is
-    // tried first, then the ones next to it, then those that got furthest, then the rest as before. (Before, the
-    // latest tick always came first - "it does not have to be the last click".) The ship, wave, UFO, swing find
+    // spot where the try died are tried first (v2.0.4: in the search's own order, see below), then the rest as
+    // before. The ship, wave, UFO, swing find
     // their way much sooner that way. The dummy is only a guess (moving objects stand still for it): every switch
     // is still played by the real game, nothing is left out. 1-player only (the dummy is one player).
     void guideCands(PlayLayer* pl, Seg& s, int e) {
@@ -879,20 +879,22 @@ namespace {
             first = std::min(first, t);
             last = std::max(last, t);
         }
-        struct Item { int c; int group; double key; };
+        // v2.0.4: the dummy only moves the switches it saw getting past to the front - in the SAME order as
+        // before (the search's own order: the normal way of the level first). Everything else keeps its old order.
+        // In v2.0.3 the middle one came first and the ones the dummy saw dying were sorted by how far they got:
+        // the dummy (moving objects stand still for it, no triggers) then often led the search away from the
+        // normal path. The middle switch is picked at the end ("every switch to the middle", checked by the game).
+        struct Item { int c; };
         std::vector<Item> items;
         std::vector<char> used(s.cands.size(), 0);
-        double mid = first <= last ? (first + last) * 0.5 : 0.0;
-        for (size_t j = 0; j < idx.size(); ++j) {
-            if (!res[j].ran) continue;
-            int c = s.cands[idx[j]];
-            used[idx[j]] = 1;
-            if (res[j].passed) items.push_back({c, 0, std::fabs(candTick(c) - mid) - res[j].x * 1e-6});
-            else items.push_back({c, 1, -static_cast<double>(res[j].x)});     // got furthest first
+        std::vector<char> pass(s.cands.size(), 0);
+        for (size_t j = 0; j < idx.size(); ++j)
+            if (res[j].ran && res[j].passed) pass[idx[j]] = 1;
+        for (size_t i = 0; i < s.cands.size(); ++i) {
+            if (!pass[i]) continue;
+            items.push_back({s.cands[i]});
+            used[i] = 1;
         }
-        std::stable_sort(items.begin(), items.end(), [](Item const& a, Item const& b) {
-            return a.group != b.group ? a.group < b.group : a.key < b.key;
-        });
         std::vector<int> order;
         order.reserve(s.cands.size());
         for (auto const& it : items) order.push_back(it.c);
@@ -1066,12 +1068,16 @@ namespace {
         g.sinceBest = 0;                // (nothing to go back to: look again after the next tries)
         if (d < 1) return false;
         float spot = std::max(g.markX, deathX(g.path[static_cast<size_t>(d)]));     // (the furthest it got lately)
-        float dist = g.jumpDist;
+        // v2.0.4: every "back to the spot" in a row without a new best goes one step (15 blocks) further back
+        // than the time before. Before, it went back the same 12 blocks again and again and was stuck there for
+        // good (1500 tries at 18%): the right way often starts further back (the normal path of the level).
+        float extra = static_cast<float>(std::min(g.jumpRow, 6)) * kJumpMax;
+        float dist = g.jumpDist + extra;
         g.jumpDist = std::min(g.jumpDist + kJumpBase, kJumpMax);
         for (int k = d - 1; k >= 0; --k) {
             float sx = startX(g.path[static_cast<size_t>(k + 1)]);
             if (sx > spot - dist) continue;
-            if (sx < spot - 2.f * kJumpMax) break;          // (not that far: it would search somewhere else)
+            if (sx < spot - 2.f * kJumpMax - extra) break;  // (not that far: it would search somewhere else)
             Seg const& s = g.path[static_cast<size_t>(k)];
             if (s.next >= s.cands.size()) continue;        // nothing left to try there
             auto& J = g.jump;
@@ -1111,7 +1117,8 @@ namespace {
             J.on = false;                               // (the search left that piece: all of it was tried)
             return false;
         }
-        if (++J.tries < kJumpBudget) return false;
+        // (v2.0.4: more tries the further back it went - a longer way needs more of them)
+        if (++J.tries < kJumpBudget * (1 + std::min(g.jumpRow, 4))) return false;
         J.on = false;
         auto& L = g.path[static_cast<size_t>(k)].later;
         auto it = std::find_if(L.begin(), L.end(),
@@ -1126,8 +1133,9 @@ namespace {
         g.sinceBest = 0;
         ++g.jumpReturns;
         ++g.serial;
-        log::info("[bot] going back found nothing better in {} tries - back to the spot where it was stuck",
-                  kJumpBudget);
+        log::info("[bot] going back found nothing better in {} tries - back to the spot where it was stuck "
+                  "(next time {} blocks further back)", J.tries, static_cast<int>(kJumpMax / 30.f));
+        ++g.jumpRow;
         pickNext();
         return true;
     }
@@ -1411,6 +1419,7 @@ namespace {
         if (g.bestX > g.bestMark + 30.f) {          // a new best: the next jump back is a short one again
             g.bestMark = g.bestX;
             g.jumpDist = kJumpBase;
+            g.jumpRow = 0;
         }
         int d = static_cast<int>(g.path.size()) - 1;
         auto& top = g.path[static_cast<size_t>(d)];
@@ -2013,6 +2022,7 @@ std::string start() {
     g.markX = g.bestMark = 0.f;
     g.sinceBest = 0;
     g.jumpDist = kJumpBase;
+    g.jumpRow = 0;
     g.jump = decltype(g.jump){};
     g.jumpSerial = g.jumpWins = g.jumpReturns = 0;
     g.cpMsSum = 0.0;

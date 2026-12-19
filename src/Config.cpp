@@ -82,6 +82,14 @@ void Cfg::load() {
         int const* old[9] = {&cbf1, &cbf2, &cbf3, &cbf4, &cbf5, &cbf6, &cbf7, &cbf8, &cbf9};
         for (size_t i = 0; i < bands.size() && i < 9; ++i) bands[i].color = *old[i] & 0xFFFFFF;
     }
+    // v2.0.4: three band lists. Band 1 is the list you had ("bands"), Band 2 NaN's CBF groups, Band 3 your own.
+    bandStore[0] = bands;
+    for (int k = 1; k < kBandSets; ++k) {
+        auto t = m->getSavedValue<std::string>(k == 1 ? "bands2" : "bands3", "");
+        bandStore[k] = t.rfind("v1", 0) == 0 ? readBands(t) : bandSetDefault(k);
+    }
+    bandSet = std::clamp(bandSet, 0, kBandSets - 1);
+    bands = bandStore[bandSet];
     decFrames = std::clamp(decFrames, 0, kMaxDecimals);
     decMs = std::clamp(decMs, 0, kMaxDecimals);
     decHz = std::clamp(decHz, 0, kMaxDecimals);
@@ -95,7 +103,11 @@ void Cfg::save() const {
     KT_INTS(X)
     KT_STRINGS(X)
 #undef X
-    m->setSavedValue<std::string>("bands", writeBands(bands));
+    // the list in use is saved in its own slot, the other two as they are
+    auto listOf = [&](int k) -> std::vector<Band> const& { return k == bandSet ? bands : bandStore[k]; };
+    m->setSavedValue<std::string>("bands", writeBands(listOf(0)));
+    m->setSavedValue<std::string>("bands2", writeBands(listOf(1)));
+    m->setSavedValue<std::string>("bands3", writeBands(listOf(2)));
     // Write to disk now. Otherwise settings only reach the disk when the game closes normally - on a phone the
     // game is usually swiped away, so changes (like TPS back to 240) were lost and the old value came back.
     (void)m->saveData();
@@ -126,7 +138,17 @@ std::vector<Band> Cfg::defaultBands() {
     return v;
 }
 
-void Cfg::resetBands() { bands = defaultBands(); }
+// Band 1 and Band 2 start as NaN's CBF groups, Band 3 (your own) starts empty
+std::vector<Band> Cfg::bandSetDefault(int set) { return set == 2 ? std::vector<Band>{} : defaultBands(); }
+
+void Cfg::selectBandSet(int set) {
+    set = std::clamp(set, 0, kBandSets - 1);
+    bandStore[std::clamp(bandSet, 0, kBandSets - 1)] = bands;
+    bandSet = set;
+    bands = bandStore[set];
+}
+
+void Cfg::resetBands() { bands = bandSetDefault(bandSet); }
 
 void Cfg::sortBands() {
     std::stable_sort(bands.begin(), bands.end(), [](Band const& a, Band const& b) { return a.lo < b.lo; });
@@ -163,7 +185,8 @@ int Cfg::colorBandOf(float frames) const {
 int Cfg::windowColor(int ticks, float exactTicks) const {
     int b = colorBandFor(ticks, exactTicks);
     int col = bandColor(b);
-    if (!(exactTicks > 0.f) || b < 0 || b >= static_cast<int>(bands.size())) return col;
+    // v2.0.4: "Gradient" off (the default) - the ring has exactly its band's color, like the band list
+    if (!ringGradient || !(exactTicks > 0.f) || b < 0 || b >= static_cast<int>(bands.size())) return col;
     auto const& band = bands[static_cast<size_t>(b)];
     if (!(band.hi > band.lo)) return col;
     int nb = -1;                                  // the next switched-on band above it
@@ -224,6 +247,8 @@ long long Cfg::displayKey() const {
         mix(b.on ? 1 : 2);
         for (char ch : b.name) mix(ch);
     }
+    mix(bandSet);
+    mix(ringGradient ? 3 : 4);
     mix(decFrames);
     mix(decMs);
     mix(decHz);

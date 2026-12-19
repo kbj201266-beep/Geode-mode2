@@ -11,7 +11,9 @@
     X(layoutMode, false) X(practiceSync, false) \
     X(counterHud, true) X(counterSfx, true) X(ignoreInputs, true) X(counterOverlay, true) X(saveOnFinish, true) X(counterList, false) \
     X(autoclicker, false) X(preciseCount, true) X(hitboxFill, false) X(showCps, true) \
-    X(multiOn, true) X(unlockIcons, false) X(showFree, true) X(deathHitboxes, true)
+    X(multiOn, true) X(unlockIcons, false) X(showFree, true) X(deathHitboxes, true) X(ringGradient, false)
+// ringGradient = "Gradient" (Bands window, v2.0.4): rings / numbers fade towards the next band's color. Off (the
+// default): every ring has exactly its band's color - the same color as in the band list and the results list.
 // deathHitboxes = "Hitboxes on death": when you die the hitboxes (objects + player) appear, also with "Hitboxes"
 // off. It replaces GD's own automatic hitboxes on death (off = no hitboxes when you die).
 // preciseCount = "CBF Count": windows measured between frames (decimals). Off: whole frames only, also for
@@ -28,7 +30,9 @@
 #define KT_INTS(X) X(trailLen, 90) X(pathLen, 90) X(trailTicks, 480) \
     X(cbf1, 0xF34D86) X(cbf2, 0xF34F53) X(cbf3, 0xEFAF5F) X(cbf4, 0xF4F789) X(cbf5, 0x96F198) \
     X(cbf6, 0x93F4F3) X(cbf7, 0x79B6F3) X(cbf8, 0x7872F3) X(cbf9, 0xB072F3) \
-    X(decFrames, 2) X(decMs, 2) X(decHz, 0) X(frameTps, 0) X(multiGap, 0)
+    X(decFrames, 2) X(decMs, 2) X(decHz, 0) X(frameTps, 0) X(multiGap, 0) X(bandSet, 0)
+// bandSet (v2.0.4): which band list is used - 0 = Band 1 (your list as it was), 1 = Band 2 (CBF, NaN's CBF
+// groups), 2 = Band 3 (your own, starts empty)
 // labels shown for 2, 3 ... 10 presses on the same frame (multi-press, "dongta")
 #define KT_STRINGS(X) \
     X(multi2, "2x") X(multi3, "3x") X(multi4, "4x") X(multi5, "5x") X(multi6, "6x") \
@@ -62,7 +66,11 @@ struct Cfg {
 #define X(n, d) std::string n = d;
     KT_STRINGS(X)
 #undef X
-    std::vector<Band> bands;
+    std::vector<Band> bands;                // the band list in use (= bandStore[bandSet] while it is edited)
+    std::vector<Band> bandStore[3];         // Band 1 / 2 / 3 (v2.0.4); the one in use lives in `bands`
+    static constexpr int kBandSets = 3;
+    void selectBandSet(int set);            // keeps the list in use, then switches to that one
+    static std::vector<Band> bandSetDefault(int set);
 
     static Cfg& get();
     void load();

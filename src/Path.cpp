@@ -35,7 +35,10 @@
 #include "PlayerState.hpp"
 #include <algorithm>
 #include <chrono>
+#include <climits>
 #include <cmath>
+#include <cstdint>
+#include <vector>
 
 using namespace geode::prelude;
 
@@ -336,9 +339,10 @@ namespace {
             }
         }
     }
-    // the dummy as player 1 was in `st`, the button held / let go from now on
-    void startFrom(PlayLayer* pl, PState const& st, bool hold) {
-        g_fake->copyAttributes(pl->m_player1);
+    // the dummy as player 1 was in `st`, the button held / let go from now on (p2, v2.0.9: player 2 - 2-player
+    // levels, dual parts)
+    void startFrom(PlayLayer* pl, PState const& st, bool hold, bool p2 = false) {
+        g_fake->copyAttributes((p2 && pl->m_player2) ? pl->m_player2 : pl->m_player1);
         loadPlayer(g_fake, st);
         g_fake->m_playEffects = false;
         g_fake->setVisible(false);
@@ -399,7 +403,7 @@ bool probe(PlayLayer* pl, std::vector<ProbeJob> const& jobs, float dt, int maxTi
         g_simDead = false;
         {
             struct SimOff { ~SimOff() { g_sim = false; } } simOff;
-            startFrom(pl, *j.st, j.hold);
+            startFrom(pl, *j.st, j.hold, j.p2);
             r.ran = true;
             r.x = j.st->pos.x;
             int n = 0;
@@ -430,6 +434,280 @@ bool probe(PlayLayer* pl, std::vector<ProbeJob> const& jobs, float dt, int maxTi
             if (!r.dead && n >= maxTicks) r.passed = true;     // alive for the whole look-ahead
         }
     }
+    unprotect();
+    putBack();
+    return any;
+}
+
+// ---- v2.0.9: the dummy's own search (Common.hpp, plan - Bot.cpp, deepPlan) ----
+// A real try costs a level reset (50-100 ms in big levels); the dummy plays a tick in microseconds. So the dummy
+// now searches by itself the way Pathfinder v2 does - a switch, play on until it dies, the switches right before
+// that death (the latest first), and so on, depth-first - and the real try only plays the way it found, all of it
+// at once. A switch can come on ANY tick, 1 tick after the one before at the earliest (spam: at 240 TPS up to
+// 120 clicks per second, at 480 TPS 240). States it reached already are skipped (the way on from there is the
+// same). Everything the dummy touches is put back exactly like for probe.
+namespace {
+    // states the planner reached already: tick, rounded position / y speed, mode, button
+    struct PlanSeen {
+        std::vector<uint64_t> slot;
+        size_t used = 0;
+        void init() {
+            constexpr size_t kSize = size_t(1) << 16;
+            if (slot.size() != kSize) slot.assign(kSize, 0);
+            else std::fill(slot.begin(), slot.end(), 0);
+            used = 0;
+        }
+        // true = new (remembered now)
+        bool add(uint64_t k) {
+            if (slot.empty()) return true;
+            if (k == 0) k = 1;
+            if (used * 10 >= slot.size() * 7) return true;          // (full: nothing is skipped any more)
+            size_t mask = slot.size() - 1;
+            for (size_t i = static_cast<size_t>(k) & mask;; i = (i + 1) & mask) {
+                if (slot[i] == k) return false;
+                if (slot[i] == 0) {
+                    slot[i] = k;
+                    ++used;
+                    return true;
+                }
+            }
+        }
+    };
+    PlanSeen g_planSeen;
+    uint64_t pmix(uint64_t h, uint64_t v) {
+        uint64_t x = h ^ (v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2));
+        x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+        return x ^ (x >> 31);
+    }
+    // rounded to 1/16 unit (a block is 30 units)
+    uint64_t pq(double v) {
+        return std::isfinite(v) ? static_cast<uint64_t>(std::llround(v * 16.0)) : 0x7ff0ULL;
+    }
+    uint64_t planKey(int tick, bool down) {
+        auto p = g_fake->getPosition();
+        uint64_t h = pmix(0x9a17ULL, static_cast<uint64_t>(static_cast<uint32_t>(tick)));
+        h = pmix(h, pq(p.x));
+        h = pmix(h, pq(p.y));
+        h = pmix(h, pq(static_cast<double>(g_fake->m_yVelocity)));
+        uint64_t f = 0;
+        int bit = 0;
+        auto add = [&](bool b) { f |= static_cast<uint64_t>(b ? 1 : 0) << bit++; };
+        add(g_fake->m_isShip); add(g_fake->m_isBird); add(g_fake->m_isDart); add(g_fake->m_isSwing);
+        add(g_fake->m_isBall); add(g_fake->m_isRobot); add(g_fake->m_isSpider); add(g_fake->m_isUpsideDown);
+        add(g_fake->m_isOnGround); add(g_fake->m_vehicleSize < 0.99f); add(down);
+        return pmix(h, f);
+    }
+    constexpr size_t kPlanCands = 18;          // switches tried after one death of the dummy at most
+}
+
+bool plan(PlayLayer* pl, std::vector<PlanRoot> const& roots, bool p2, float dt, float spotX, float goalX,
+          int maxTicks, int maxFlips, int window, double budgetMs, PlanOut& out) {
+    out = PlanOut{};
+    if (!pl || !pl->m_player1 || roots.empty() || g_sim || !(dt > 0.f) || maxTicks <= 0) return false;
+    if (p2 && !pl->m_player2) return false;
+    if (!ensureDummy(pl)) return false;
+    ensureCache(pl);
+    float lo = 1e30f;
+    for (auto const& r : roots)
+        if (r.st && r.st->valid && r.tick >= 0) lo = std::min(lo, r.st->pos.x);
+    if (lo > 1e29f) return false;
+    auto t0 = std::chrono::steady_clock::now();
+    auto elapsed = [&]() {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    };
+    // the same things are kept as for probe, put back after every piece the dummy plays
+    auto& gs = pl->m_gameState;
+    auto lastPortal1 = gs.m_lastActivatedPortal1;
+    auto lastPortal2 = gs.m_lastActivatedPortal2;
+    auto activated = gs.m_activatedObjectIDs;
+    auto eventCounts = gs.m_gameEventCounts;
+    auto timeMod = gs.m_timeModRelated;
+    auto timeMod2 = gs.m_timeModRelated2;
+    auto col1 = pl->m_player1CollisionBlock;
+    auto col2 = pl->m_player2CollisionBlock;
+    savePlayer(pl->m_player1, g_keep1);
+    savePlayer(pl->m_player2, g_keep2);
+    auto putBack = [&]() {
+        gs.m_lastActivatedPortal1 = lastPortal1;
+        gs.m_lastActivatedPortal2 = lastPortal2;
+        gs.m_activatedObjectIDs = activated;
+        gs.m_gameEventCounts = eventCounts;
+        gs.m_timeModRelated = timeMod;
+        gs.m_timeModRelated2 = timeMod2;
+        pl->m_player1CollisionBlock = col1;
+        pl->m_player2CollisionBlock = col2;
+        restorePlayer(pl->m_player1, g_keep1);
+        restorePlayer(pl->m_player2, g_keep2);
+    };
+    float reach = std::max(goalX, lo) + 160.f;
+    protect(lo - 150.f, std::min(reach, lo + static_cast<float>(maxTicks) * dt * 12.f + 150.f) + 150.f);
+
+    // the dummy's states of the piece it plays right now (ring: tick % W) - the switches after it start there
+    int W = std::max(8, window);
+    static std::vector<PState> ring;
+    static std::vector<int> ringT;
+    if (ring.size() != static_cast<size_t>(W)) ring.resize(static_cast<size_t>(W));
+    ringT.assign(static_cast<size_t>(W), INT_MIN);
+    int coarse = std::max(2, static_cast<int>(std::lround(0.5 / dt)));    // ticks per 1/120 s
+    g_planSeen.init();
+
+    struct Frame {
+        int t0 = 0;                    // its switch (the root: the switch the real search tries)
+        bool down = false;             // the button from then on
+        std::vector<int> ct;           // the switches to try after it: their ticks, the latest first
+        std::vector<PState> cs;        // ... and the dummy's state at the start of each of those ticks
+        size_t next = 0;
+    };
+    bool any = false;
+    int nodes = 0;
+    long long ticks = 0;
+    // plays one piece: from `st` (the start of tick t), the button `down` from then on. 0 = it died (the switches
+    // to try are in fr), 1 = it got there, 2 = nothing more here (a state reached before, a portal before the spot,
+    // out of time)
+    auto runPiece = [&](PState const& st, int t, bool down, int rootTick, Frame& fr, float& xOut) -> int {
+        if (any) putBack();
+        any = true;
+        freshFrom(st.pos.x + 1.f);
+        ++nodes;
+        int result = 2, dieT = -1;
+        float x = st.pos.x;
+        g_sim = true;
+        g_simDead = false;
+        {
+            struct SimOff { ~SimOff() { g_sim = false; } } simOff;
+            startFrom(pl, st, down, p2);
+            for (int n = 0;; ++n) {
+                int tk = t + n;
+                if (tk - rootTick >= maxTicks) {        // alive for the whole look-ahead
+                    result = 1;
+                    break;
+                }
+                if (n > 0) {
+                    if (!g_planSeen.add(planKey(tk, down))) break;     // reached before: nothing new from here
+                    size_t k = static_cast<size_t>(tk) % static_cast<size_t>(W);
+                    savePlayer(g_fake, ring[k]);
+                    ringT[k] = tk;
+                }
+                g_fake->update(dt);
+                pl->checkCollisions(g_fake, dt, false);
+                takeSpeed(pl->m_player1, g_keep1);
+                takeSpeed(pl->m_player2, g_keep2);
+                ++ticks;
+                if (g_simDead) {
+                    result = 0;
+                    dieT = tk;
+                    break;
+                }
+                float px = g_fake->getPositionX();
+                if (px > x) x = px;
+                if (hitsEnder()) {                      // a portal that changes the whole level
+                    if (px > spotX + 30.f) result = 1;  // (past the spot: the real game goes on from there)
+                    break;
+                }
+                if (px >= goalX) {
+                    result = 1;
+                    break;
+                }
+                if ((n & 63) == 63 && elapsed() > budgetMs) break;
+            }
+        }
+        xOut = x;
+        if (result != 0) return result;
+        // the switches to try after this piece: the latest first - every tick right before the death (spam), then
+        // every 2nd, then every 1/60 s (not before its own switch: 1 tick after it at the earliest)
+        fr.t0 = t;
+        fr.down = down;
+        fr.next = 0;
+        fr.ct.clear();
+        fr.cs.clear();
+        int loT = std::max(t + 1, dieT - W + 1);
+        for (int c = dieT; c >= loT && fr.ct.size() < kPlanCands;) {
+            size_t k = static_cast<size_t>(c) % static_cast<size_t>(W);
+            if (ringT[k] == c) {
+                fr.ct.push_back(c);
+                fr.cs.push_back(ring[k]);
+            }
+            int dist = dieT - c;
+            c -= dist < 4 ? 1 : dist < 12 ? 2 : coarse * 2;
+        }
+        return fr.ct.empty() ? 2 : 0;
+    };
+
+    float bestX = spotX + 30.f;          // a way that does not get there must at least get a block past the spot
+    int bestRoot = -1;
+    std::vector<int> bestFlips;
+    bool done = false;
+    std::vector<Frame> stack;
+    stack.reserve(static_cast<size_t>(std::max(1, maxFlips)) + 2);
+    for (size_t ri = 0; ri < roots.size() && !done; ++ri) {
+        auto const& R = roots[ri];
+        if (!R.st || !R.st->valid || R.tick < 0) continue;
+        double now = elapsed();
+        if (now > budgetMs) break;
+        // the first root may take a bigger part of the time (it is the one the search would try first)
+        double rootEnd = std::min(budgetMs, now + budgetMs * (ri == 0 ? 0.4 : 0.2));
+        stack.clear();
+        Frame root;
+        float x = 0.f;
+        int r = runPiece(*R.st, R.tick, R.hold, R.tick, root, x);
+        if (r == 1) {
+            out.reached = true;
+            out.root = static_cast<int>(ri);
+            out.x = x;
+            done = true;
+            break;
+        }
+        if (x > bestX) {
+            bestX = x;
+            bestRoot = static_cast<int>(ri);
+            bestFlips.clear();
+        }
+        if (r != 0) continue;
+        stack.push_back(std::move(root));
+        while (!stack.empty() && !done) {
+            if (elapsed() > rootEnd) break;
+            Frame& top = stack.back();
+            if (top.next >= top.ct.size() || static_cast<int>(stack.size()) - 1 >= maxFlips) {
+                stack.pop_back();
+                continue;
+            }
+            int c = top.ct[top.next];
+            PState st = std::move(top.cs[top.next]);
+            ++top.next;
+            bool down = !top.down;
+            Frame child;
+            float cx = 0.f;
+            int cr = runPiece(st, c, down, R.tick, child, cx);
+            // (`top` is not used after this point: the stack may grow)
+            if (cr == 1 || cx > bestX) {
+                std::vector<int> fl;
+                fl.reserve(stack.size() + 1);
+                for (size_t i = 1; i < stack.size(); ++i) fl.push_back(stack[i].t0);
+                fl.push_back(c);
+                if (cr == 1) {
+                    out.reached = true;
+                    out.root = static_cast<int>(ri);
+                    out.flips = std::move(fl);
+                    out.x = cx;
+                    done = true;
+                    break;
+                }
+                bestX = cx;
+                bestRoot = static_cast<int>(ri);
+                bestFlips = std::move(fl);
+            }
+            if (cr == 0) stack.push_back(std::move(child));
+        }
+    }
+    if (!out.reached && bestRoot >= 0) {
+        out.root = bestRoot;
+        out.flips = std::move(bestFlips);
+        out.x = bestX;
+    }
+    out.nodes = nodes;
+    out.ticks = ticks;
+    stack.clear();
     unprotect();
     putBack();
     return any;

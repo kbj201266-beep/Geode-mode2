@@ -62,8 +62,15 @@
 //    switch after each switch (up, then down again), switches with which the dummy dies even earlier are tried
 //    last, and - v2.0.7 - when the dummy found such a second switch, the real try plays it too: the next piece
 //    of the way is found without a level reset of its own (in flying parts most of them). If everything after it
-//    loses, that piece runs on its own again, so no way is left out. v2.0.8: the switch tried first gets a plan
-//    of up to 4 switches (8 blocks ahead), all played by one real try. The log shows where the time goes.
+//    loses, that piece runs on its own again, so no way is left out. The log shows where the time goes.
+//  - v2.0.9 - the dummy searches by itself (deepPlan, Path.cpp plan): after every death it searches on like the
+//    bot does - up, down and back (its first switch up to 0.75 s before the death, also in the pieces before the
+//    one that died), a switch on ANY tick (spam: at 480 TPS up to 240 clicks per second), depth-first, states it
+//    reached already skipped - until it is 20 blocks past the spot. The real try then plays that whole way at
+//    once: one level reset (50-100 ms) for the whole way instead of one per switch. The real game stays the judge:
+//    where it goes another way than the dummy (moving objects, triggers), the search goes on from there as always,
+//    nothing is left out. In 2-player levels too (before: the dummy never ran in them). The way into a mode change
+//    is tried 240 times at most (it took 1763 tries once and did not help).
 //  - Then every switch goes to the MIDDLE of what works (v2.0.3; before: "hold as early, let go as late as you
 //    can"): how far earlier and how far later it still works is measured (1, 2, 4, 8 ... ticks, then halving),
 //    and it is put in the middle of the two - as long as the way stays the same after it
@@ -116,7 +123,9 @@ namespace {
     // after a mode change (v2.0.1, see portalStart)
     constexpr int kPortalStuck = 60;          // tries without a block further before it looks for a mode change
     constexpr int kPortalTries = 40;          // tries per switch before the portal (on average, 400 at most)
-    constexpr int kPortalSteps = 16;          // switches before one mode change tried at most
+    constexpr int kPortalSteps = 6;           // switches before one mode change tried at most (v2.0.9: 16 -> 6)
+    constexpr int kPortalTotal = 240;         // v2.0.9: tries for the way into one mode change at most (it took
+                                              // 1763 tries once and did not help)
     constexpr float kPortalReach = 300.f;     // the mode change is at most 10 blocks before the spot
     constexpr double kPortalBack = 0.75;      // switches at most this many seconds before the portal
     // leaving out needless clicks (v2.0.1, see nextPrune): stops after this long
@@ -124,9 +133,13 @@ namespace {
     // the Pathfinder plays ahead (v2.0.3, see guideCands)
     constexpr size_t kGuideMax = 48;          // switches played by the dummy per death at most
     constexpr float kGuideAhead = 60.f;       // "gets past the spot": 2 blocks past where the try died
-    constexpr double kGuideMs = 30.0;         // time for that per death at most
-    constexpr float kChainAhead = 240.f;      // v2.0.8: a longer plan looks 8 blocks past the spot (extendPlan)
-    constexpr double kChainMs = 12.0;         // ... and takes 12 ms at most per death
+    constexpr double kGuideMs = 15.0;         // time for that per death at most (v2.0.9: 30 -> 15, see deepPlan)
+    // v2.0.9: the dummy's own search (deepPlan)
+    constexpr double kPlanBack = 0.75;        // its first switch at most this many seconds before the death
+    constexpr float kPlanAhead = 600.f;       // it searches until it is 20 blocks past the spot
+    constexpr double kPlanSeconds = 3.0;      // ... or alive this long after its first switch
+    constexpr int kPlanFlips = 64;            // switches after the first one at most
+    constexpr size_t kPlanRoots = 40;         // first switches it starts from at most
 
     enum class Phase { Search, Prune, Canon, Verify };
     enum class End { None, Dead, Covered, Done, Converged, Bad, TooLong };
@@ -172,13 +185,16 @@ namespace {
         bool deadEnd = false;                 // it was put aside as a dead end once (see pickNext)
         int mark = 0;                         // first piece put aside by "back further" number `mark` (jumpBack)
         bool dieP2 = false;                   // 2-player: its run ended with player 2's death (its switches first)
-        // v2.0.7 / v2.0.8 - one try, several switches: the dummy saw that this switch gets past the spot with more
-        // switches after it, at the ticks in planFlips (up to 3). The real try then plays those too (a new piece
-        // starts at each by itself, see planSplit) - the next switches are found without level resets of their
-        // own. `planned`: that happened, this piece never ran on its own. If everything after it loses, it runs on
-        // its own then (see pickNext): no way is left out.
+        // v2.0.7 - v2.0.9 - one try, several switches: the dummy saw that this switch gets past the spot with more
+        // switches after it, at the ticks in planFlips (v2.0.9: up to 64). The real try then plays those too (a new
+        // piece starts at each by itself, see planSplit) - the next switches are found without level resets of
+        // their own. `planned`: that happened, this piece never ran on its own. If everything after it loses, it
+        // runs on its own then (see pickNext): no way is left out.
         std::vector<int> planFlips;
         bool planned = false;
+        // (v2.0.9) running on its own after it was planned: its states up to this tick were remembered by the
+        // planned try (planSplit) - they do not stop this try (it goes on past the planned switch, that is new)
+        int noCoverTo = -1;
         // candidates the dummy found such switches after for: the candidate and the ticks of the switches after it
         struct Plan { int cand = 0; std::vector<int> at; };
         std::vector<Plan> plans;
@@ -332,7 +348,20 @@ namespace {
         int guided = 0, guidedPass = 0;       // deaths looked at with the dummy / with switches that got past
         int guidedTwo = 0;                    // v2.0.5: switches that got past with one more switch after them
         int planSplits = 0, planReruns = 0;   // v2.0.7: second switches played in the same try / pieces run again
-        int chains = 0;                       // v2.0.8: longer plans (more than one switch after the first)
+        // v2.0.9: player 2's states (2-player levels, dual parts: the dummy plays the player who died)
+        std::vector<PState> ps2;
+        std::vector<int> psTick2;
+        // v2.0.9: the dummy's own search (deepPlan)
+        int plansMade = 0, plansFar = 0, plansBack = 0;
+        long long planFlipsN = 0;
+        double planMs5 = 0.0;
+        int plans5 = 0, planNodes5 = 0;
+        long long planTicks5 = 0;
+        double planEma = 0.5;                 // how much of the dummy's ways the real tries played (0..1)
+        int tryPlanned = 0, trySplits0 = 0;   // the try running now: switches planned for it, planSplits before it
+        bool backTry = false;                 // the try running now starts further back (deepPlan)
+        float backSpot = 0.f;
+        int backFails = 0;                    // such tries in a row that did not get past their spot
         double guideMsSum = 0.0;
         Clock::time_point previewT;           // the preview lines were last worked out then
         // canon (v2.0.3): every switch goes to the MIDDLE of the ticks it works on - earliest and latest measured
@@ -858,123 +887,60 @@ namespace {
         return x;
     }
 
-    // v2.0.8 - a longer plan for the switch that is tried first: the dummy plays on from it, 8 blocks past the
-    // spot where the try died. Where it dies, one more switch is tried at 4 points between the last switch and
-    // that death (the one that gets past, else the one that gets furthest), up to 3 switches after the first one.
-    // The real try then plays all of them (planSplit): up to 4 switches found with ONE level reset. A plan the
-    // real game does not follow costs nothing extra - the try simply dies where it dies, and every switch is still
-    // tried as before. 12 ms at most per death.
-    void extendPlan(PlayLayer* pl, Seg& s, int c, float dt, int maxTicks) {
-        if ((c & 1) != 0 || g.ps.empty()) return;
-        int t = candTick(c);
-        size_t k = static_cast<size_t>(t) % g.ps.size();
-        if (g.psTick[k] != t || !g.ps[k].valid) return;
-        PState const* st = &g.ps[k];
-        bool hold = (s.btn & 1) == 0;
-        std::vector<int> fl;                              // the switches after the first one, ticks after it
-        for (auto const& pf : s.plans)
-            if (pf.cand == c)
-                for (int a : pf.at) if (a > t) fl.push_back(a - t);
-        if (fl.size() > 3) fl.resize(3);
-        float goal = deathX(s) + kChainAhead;
-        int ticks = maxTicks + g.tps;                      // (1 s more: it looks further ahead)
-        auto t0 = Clock::now();
-        auto jobOf = [&](std::vector<int> const& v) {
-            path::ProbeJob j{st, hold};
-            if (v.size() > 0) j.flipAt = v[0];
-            if (v.size() > 1) j.flip2 = v[1];
-            if (v.size() > 2) j.flip3 = v[2];
-            return j;
-        };
-        bool changed = false;
-        for (int step = 0; step < 3; ++step) {
-            double used = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-            if (used > kChainMs) break;
-            std::vector<path::ProbeResult> r1;
-            if (!path::probe(pl, {jobOf(fl)}, dt, ticks, goal, r1, kChainMs) || r1.empty() || !r1[0].ran) break;
-            auto const& r = r1[0];
-            if (r.passed || !r.dead || fl.size() >= 3) break;     // gets that far / not dead / plan full
-            int from = fl.empty() ? 1 : fl.back() + 1;
-            if (r.ticks - from < 2) break;
-            std::vector<path::ProbeJob> js;
-            std::vector<int> ats;
-            for (int q = 1; q <= 4; ++q) {
-                int at = from + (r.ticks - from) * q / 5;
-                if (at < from || at >= r.ticks || (!ats.empty() && at == ats.back())) continue;
-                auto v = fl;
-                v.push_back(at);
-                js.push_back(jobOf(v));
-                ats.push_back(at);
-            }
-            if (js.empty()) break;
-            std::vector<path::ProbeResult> r4;
-            if (!path::probe(pl, js, dt, ticks, goal, r4, kChainMs) || r4.size() != js.size()) break;
-            int best = -1;
-            for (size_t q = 0; q < js.size(); ++q) {        // the latest one that gets past, else the furthest
-                if (!r4[q].ran) continue;
-                if (r4[q].passed) best = static_cast<int>(q);
-            }
-            if (best < 0) {
-                float bx = r.x + 30.f;                      // (must get at least a block further than without it)
-                for (size_t q = 0; q < js.size(); ++q)
-                    if (r4[q].ran && r4[q].x > bx) {
-                        bx = r4[q].x;
-                        best = static_cast<int>(q);
-                    }
-            }
-            if (best < 0) break;
-            fl.push_back(ats[static_cast<size_t>(best)]);
-            changed = true;
-            if (r4[static_cast<size_t>(best)].passed) break;
-        }
-        double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-        g.guideMsSum += ms;
-        g.guideSum5 += ms;
-        if (!changed || fl.empty()) return;
-        std::vector<int> at;
-        for (int a : fl) at.push_back(t + a);
-        bool have = false;
-        for (auto& pf : s.plans)
-            if (pf.cand == c) {
-                pf.at = at;
-                have = true;
-            }
-        if (!have) s.plans.push_back(Seg::Plan{c, at});
-        ++g.chains;
-    }
-
     // v2.0.3 - the Pathfinder plays ahead. A try died at tick e: before its switches are tried for real (a level
     // reset each), the dummy (the green / red Pathfinder, Path.cpp) plays the ones of the last 0.5 s - each from
     // player 1's exact state at that tick, with the button switched from there on. The switches that get past the
     // spot where the try died are tried first (v2.0.4: in the search's own order, see below), then the rest as
     // before. The ship, wave, UFO, swing find
     // their way much sooner that way. The dummy is only a guess (moving objects stand still for it): every switch
-    // is still played by the real game, nothing is left out. 1-player only (the dummy is one player).
+    // is still played by the real game, nothing is left out. v2.0.9: in 2-player levels too (before: 1-player only,
+    // so in a 2-player level the dummy never ran at all) - it plays the player who died, with that player's button.
+    // (1-player levels in a dual part: one button moves both players - the dummy is one, it stays out there.)
+    // Which player the dummy plays for the death of piece s: false = none, p2 = player 2.
+    bool dummyFor(Seg const& s, bool& p2) {
+        p2 = false;
+        if (s.rec.empty()) return false;
+        bool dual = s.rec.back().p[1].ok;
+        if (dual && !g.two) return false;
+        p2 = g.two && dual && s.dieP2;
+        return !(p2 ? g.ps2 : g.ps).empty();
+    }
+    float spotOf(Seg const& s, bool p2) {
+        if (s.rec.empty()) return 0.f;
+        return p2 && s.rec.back().p[1].ok ? s.rec.back().p[1].x : s.rec.back().p[0].x;
+    }
     void guideCands(PlayLayer* pl, Seg& s, int e) {
-        if (!pl || g.two || g.ps.empty() || s.cands.empty() || s.rec.empty()) return;
-        if (s.rec.back().p[1].ok) return;                 // dual: two players on one button - the dummy is one
+        bool p2 = false;
+        if (!pl || s.cands.empty() || !dummyFor(s, p2)) return;
+        auto const& ring = p2 ? g.ps2 : g.ps;
+        auto const& ringT = p2 ? g.psTick2 : g.psTick;
+        int cb = p2 ? 1 : 0;                              // the button of that player (candidate & 1)
         int lo = std::max(s.start + 1, e - std::max(8, g.tps / 2));
         std::vector<size_t> idx;                          // places in s.cands that the dummy plays
         for (size_t i = 0; i < s.cands.size(); ++i) {
             int c = s.cands[i];
-            if ((c & 1) != 0) continue;                   // (button 2: 2-player levels only)
+            if ((c & 1) != cb) continue;                  // (the other player's button can not save him)
             int t = candTick(c);
             if (t < lo || t > e) continue;
-            size_t k = static_cast<size_t>(t) % g.ps.size();
-            if (g.psTick[k] != t || !g.ps[k].valid) continue;
+            size_t k = static_cast<size_t>(t) % ring.size();
+            if (ringT[k] != t || !ring[k].valid) continue;
             idx.push_back(i);
         }
         if (idx.empty()) return;
         std::sort(idx.begin(), idx.end(), [&](size_t a, size_t b) { return candTick(s.cands[a]) > candTick(s.cands[b]); });
         if (idx.size() > kGuideMax) idx.resize(kGuideMax);
-        bool hold = (s.btn & 1) == 0;                     // after the switch: held if it was up
+        bool hold = ((s.btn >> cb) & 1) == 0;             // after the switch: held if it was up
         std::vector<path::ProbeJob> jobs;
         jobs.reserve(idx.size());
         for (size_t i : idx) {
             int t = candTick(s.cands[i]);
-            jobs.push_back({&g.ps[static_cast<size_t>(t) % g.ps.size()], hold});
+            path::ProbeJob jb;
+            jb.st = &ring[static_cast<size_t>(t) % ring.size()];
+            jb.hold = hold;
+            jb.p2 = p2;
+            jobs.push_back(jb);
         }
-        float goal = deathX(s) + kGuideAhead;
+        float goal = spotOf(s, p2) + kGuideAhead;
         int maxTicks = (e - lo) + std::max(16, g.tps / 2);
         float dt = static_cast<float>(60.0 / std::max(1, g.tps));
         std::vector<path::ProbeResult> res;
@@ -1068,7 +1034,7 @@ namespace {
         // a level reset. Nothing is left out: they are still all tried if nothing else works. The rest keeps the
         // search's own order.
         std::vector<char> worse(s.cands.size(), 0);
-        float dX = deathX(s);
+        float dX = spotOf(s, p2);
         for (size_t j = 0; j < idx.size(); ++j) {
             auto const& r = res[j];
             size_t i = idx[j];
@@ -1084,13 +1050,12 @@ namespace {
         s.cands = std::move(order);
         s.next = 0;
         if (first <= last) ++g.guidedPass;
-        // (v2.0.8) the switch tried first gets a longer plan: up to 3 more switches, 8 blocks past the spot
-        if (!items.empty()) extendPlan(pl, s, items.front().c, dt, maxTicks);
+        // (v2.0.9: the longer plan of v2.0.8 is now the dummy's own search, see deepPlan)
         // the green / red lines: the dummy from the switch that is tried next (a few times per second)
         if (!items.empty() && since(g.previewT) > 0.12f) {
             g.previewT = Clock::now();
             int t = candTick(items.front().c);
-            path::previewFrom(pl, g.ps[static_cast<size_t>(t) % g.ps.size()], dt);
+            path::previewFrom(pl, ring[static_cast<size_t>(t) % ring.size()], dt);
         }
     }
     // the newest segment is put aside at the one before it, with everything it still has to try (its
@@ -1131,6 +1096,17 @@ namespace {
         top.planned = true;
         top.end = f - 1;
         ++top.kids;
+        // (v2.0.9) its states are remembered like those of a try that ended: a later try that reaches one of them
+        // stops there, and if this piece runs again on its own, the switch the plan made here is not tried twice
+        if (static_cast<int>(top.rec.size()) > f - top.start) top.rec.resize(static_cast<size_t>(f - top.start));
+        for (size_t i = 0; i < top.rec.size(); ++i) {
+            int t = top.start + static_cast<int>(i);
+            uint8_t prev = (i == 0 && d > 0) ? btnBefore(d) : top.btn;
+            g.seen.add(key(t, prev, top.btn, top.rec[i]));
+        }
+        // (v2.0.9) and its own switches before the planned one: tried when the search comes back to it, and the
+        // dummy can start from them when a later try dies ("back", see deepPlan)
+        buildCands(top);
         g.path.push_back(std::move(child));             // (top is not used after this)
         g.sw.push_back(swOf(d + 1));                    // (the latest switch: g.sw stays in tick order)
         ++g.planSplits;
@@ -1170,6 +1146,7 @@ namespace {
                 // button kept as it is until it dies), and its own switches are tried as always
                 top.planned = false;
                 top.planFlips.clear();
+                top.noCoverTo = top.end;        // (v2.0.9: its states up to there are remembered, see planSplit)
                 top.rec.clear();
                 top.end = -1;
                 top.cands.clear();
@@ -1375,6 +1352,8 @@ namespace {
         if (d < 1) return;
         Seg const& top = g.path[static_cast<size_t>(d)];
         if (top.next >= top.cands.size()) return;          // nothing to try after it anyway
+        // (v2.0.9) the piece before it never died - it ended at a switch the dummy planned: no spot to beat
+        if (g.path[static_cast<size_t>(d - 1)].planned) return;
         if (deathX(top) > deathX(g.path[static_cast<size_t>(d - 1)]) + kGainX) return;   // it got further: go on
         ++g.deferred;
         putAsideTop();
@@ -1422,6 +1401,7 @@ namespace {
         }
         Seg& rel = g.path[d - 1];
         Seg& up = g.path[d - 2];
+        if (rel.planned || up.planned) return false;    // (v2.0.9: pieces the dummy planned never died on their own)
         uint8_t bit = swBit(d);                     // (2-player: the release and the press of the same button)
         if (isPress(d - 1) || swBit(d - 1) != bit || rel.kids != 1 || rel.end < 0 || rel.rec.empty() ||
             top.rec.empty())
@@ -1566,6 +1546,10 @@ namespace {
             return false;
         }
         ++E.total;
+        if (E.total >= kPortalTotal) {              // (v2.0.9) enough of that: the search goes on as usual
+            portalEnd(false);
+            return false;
+        }
         Seg const& s = g.path[static_cast<size_t>(j)];
         bool left = false;                          // switches before the portal still to try there
         for (size_t i = s.next; i < s.cands.size(); ++i) {
@@ -1580,6 +1564,110 @@ namespace {
         if (++E.tries < E.budget && (left || d > j + 1 || gained)) return false;   // on as usual after piece j
         int hi = s.start;                           // next: the switch that started piece j, earlier
         return portalLevel(j - 1, hi);
+    }
+
+    // ---------- v2.0.9: the dummy searches by itself ----------
+    // How long the dummy may search per death: about half a level reset (the real try it saves costs a whole one),
+    // less while the real tries do not follow its ways (moving objects, triggers: things the dummy does not see).
+    double planBudget() {
+        double base = std::clamp(g.loadEma * 0.5, 6.0, 30.0);
+        double trust = std::clamp(g.planEma * 1.5, 0.25, 1.0);
+        return base * trust;
+    }
+
+    // A try died at tick e (piece d of the way). The dummy searches on from there by itself (Path.cpp, plan): its
+    // first switch is one of the switches the real search would try - in the piece that died, the latest first,
+    // then ("back") in the pieces before it, all within 0.75 s before the death - and after it switches of the same
+    // button on any tick, up and down, depth-first, until it is 20 blocks past the spot (or alive for 3 s, or in a
+    // portal past the spot). The real try then plays all of it at once (planSplit): what took one level reset per
+    // switch before takes one for the whole way now. Its first switch is tried first; nothing else changes - every
+    // switch is still tried as before if the real game goes another way than the dummy (moving objects...).
+    // A way that starts in a piece before the one that died: the pieces after that one are put aside (they come back
+    // later, like "back further"). Returns 2 if it did that (the caller then only picks the next try), 1 if it found
+    // a way on from the piece that died (to the goal, or at least a block past the spot), else 0.
+    int deepPlan(PlayLayer* pl, int d, int e) {
+        if (!pl || d < 0 || d >= static_cast<int>(g.path.size())) return 0;
+        bool p2 = false;
+        if (!dummyFor(g.path[static_cast<size_t>(d)], p2)) return 0;
+        auto const& ring = p2 ? g.ps2 : g.ps;
+        auto const& ringT = p2 ? g.psTick2 : g.psTick;
+        int cb = p2 ? 1 : 0;
+        int lo = std::max(1, e - static_cast<int>(std::lround(g.tps * kPlanBack)));
+        std::vector<path::PlanRoot> roots;
+        std::vector<std::pair<int, int>> who;           // (piece, switch) of each root
+        // piece j's switches of that button before tick hiT that were not tried yet, in the order it tries them
+        auto addRoots = [&](int j, int hiT) {
+            Seg const& sj = g.path[static_cast<size_t>(j)];
+            bool hold = ((sj.btn >> cb) & 1) == 0;
+            for (size_t i = sj.next; i < sj.cands.size() && roots.size() < kPlanRoots; ++i) {
+                int c = sj.cands[i];
+                if ((c & 1) != cb) continue;
+                int t = candTick(c);
+                if (t < lo || t >= hiT || t <= sj.start) continue;
+                if (t < g.loadTick) continue;           // (the ring only has this try's states from its load on)
+                size_t k = static_cast<size_t>(t) % ring.size();
+                if (ringT[k] != t || !ring[k].valid) continue;
+                if (triedSwitch(sj, c)) continue;
+                path::PlanRoot r;
+                r.st = &ring[k];
+                r.tick = t;
+                r.hold = hold;
+                roots.push_back(r);
+                who.push_back({j, c});
+            }
+        };
+        addRoots(d, e + 1);
+        // back: the pieces before it (not while "back further" or "after a mode change" run - they move pieces
+        // themselves - and not after 3 ways back in a row that did not get past their spot)
+        if (!g.jump.on && !g.portal.on && g.backFails < 3)
+            for (int j = d - 1; j >= 0 && roots.size() < kPlanRoots; --j) {
+                int hiT = g.path[static_cast<size_t>(j + 1)].start;
+                if (hiT <= lo) break;
+                addRoots(j, hiT);
+            }
+        if (roots.empty()) return 0;
+        Seg const& s = g.path[static_cast<size_t>(d)];
+        float spot = spotOf(s, p2);
+        float dt = static_cast<float>(60.0 / std::max(1, g.tps));
+        int horizon = std::max(60, static_cast<int>(std::lround(g.tps * kPlanSeconds)));
+        int window = std::max(8, static_cast<int>(std::lround(g.tps * 0.4)));
+        path::PlanOut out;
+        auto t0 = Clock::now();
+        bool ran = path::plan(pl, roots, p2, dt, spot, spot + kPlanAhead, horizon, kPlanFlips, window, planBudget(),
+                              out);
+        double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        g.guideMsSum += ms;
+        g.guideSum5 += ms;
+        g.planMs5 += ms;
+        ++g.plans5;
+        g.planNodes5 += out.nodes;
+        g.planTicks5 += out.ticks;
+        if (!ran || out.root < 0 || out.root >= static_cast<int>(roots.size())) return 0;
+        int j = who[static_cast<size_t>(out.root)].first;
+        int c = who[static_cast<size_t>(out.root)].second;
+        Seg& sj = g.path[static_cast<size_t>(j)];
+        auto first = sj.cands.begin() + static_cast<std::ptrdiff_t>(std::min(sj.next, sj.cands.size()));
+        auto it = std::find(first, sj.cands.end(), c);
+        if (it == sj.cands.end()) return 0;             // (never)
+        std::rotate(first, it, it + 1);                 // that switch is tried next...
+        bool have = false;
+        for (auto& pf : sj.plans)                       // ... with the whole way after it
+            if (pf.cand == c) {
+                pf.at = out.flips;
+                have = true;
+            }
+        if (!have) sj.plans.push_back(Seg::Plan{c, out.flips});
+        ++g.plansMade;
+        if (out.reached) ++g.plansFar;
+        g.planFlipsN += static_cast<long long>(out.flips.size());
+        // (a way that only got further - at least a block past the spot - is tried next too: that is progress)
+        if (j == d) return 1;
+        // it starts further back: the pieces after piece j are put aside (they come back later)
+        ++g.plansBack;
+        g.backTry = true;
+        g.backSpot = spot;
+        putAsideFrom(j + 1);
+        return 2;
     }
 
     void startCanon();
@@ -1621,6 +1709,8 @@ namespace {
         log::info("[bot] Pathfinder look-ahead: {} deaths played ahead by the dummy, {} with switches that got past, "
                   "{} switches got past with one more switch, {:.1f} ms each", g.guided, g.guidedPass, g.guidedTwo,
                   g.guided > 0 ? g.guideMsSum / g.guided : 0.0);
+        log::info("[bot] dummy's own search: {} ways ({} all the way, {} from further back), {} switches played in the "
+                  "same try", g.plansMade, g.plansFar, g.plansBack, g.planSplits);
         std::vector<Seg>().swap(g.path);
         g.seen.release();
         g.portal.on = false;
@@ -1634,6 +1724,17 @@ namespace {
             return;
         }
         if (g.path.empty()) return;
+        // (v2.0.9) how much of the dummy's way this try played; a way that starts further back: past its spot?
+        if (g.tryPlanned > 0) {
+            double frac = std::min(1.0, static_cast<double>(g.planSplits - g.trySplits0) / g.tryPlanned);
+            g.planEma = g.planEma * 0.85 + frac * 0.15;
+            g.tryPlanned = 0;
+        }
+        if (g.backTry) {
+            g.backTry = false;
+            if (g.runX > g.backSpot + 30.f) g.backFails = 0;
+            else ++g.backFails;
+        }
         if (kind == End::Done) {
             found();
             return;
@@ -1649,6 +1750,7 @@ namespace {
             g.bestMark = g.bestX;
             g.jumpDist = kJumpBase;
             g.jumpRow = 0;
+            g.backFails = 0;
         }
         int d = static_cast<int>(g.path.size()) - 1;
         auto& top = g.path[static_cast<size_t>(d)];
@@ -1661,6 +1763,7 @@ namespace {
         top.end = e;
         top.dieP2 = p2Died;
         top.planFlips.clear();          // (v2.0.7: died before the dummy's next switch - an ordinary try then)
+        top.noCoverTo = -1;
         size_t len = static_cast<size_t>(e - top.start + 1);
         if (top.rec.size() > len) top.rec.resize(len);
         // its states are remembered: a later try that reaches one of them goes this way from there
@@ -1670,17 +1773,31 @@ namespace {
             g.seen.add(key(t, prev, top.btn, top.rec[i]));
         }
         buildCands(top);
-        if (kind == End::Dead) guideCands(g.owner, top, e);      // (v2.0.3: the Pathfinder plays ahead)
+        // (v2.0.9) 1 = the dummy found a way on from this piece, 2 = from a piece before it (put aside after it)
+        int planned = 0;
+        if (kind == End::Dead) {
+            guideCands(g.owner, top, e);          // (v2.0.3: the Pathfinder plays ahead)
+            planned = deepPlan(g.owner, d, e);    // (v2.0.9: ... and searches on by itself)
+        }
+        // (while the real tries hardly follow the dummy's ways - moving objects, triggers - the search does not
+        // wait for them: its own ways are tried first then, but the rest goes on as before)
+        if (planned == 1 && g.planEma < 0.2) planned = 0;
         ++g.serial;
+        if (planned == 2) {                       // (`top` is gone: the next try is the dummy's way)
+            pickNext();
+            return;
+        }
         // went back further (v2.0.2): found something better, or back to the spot where it was stuck
         if (g.jump.on && jumpStep()) return;
-        // stuck after a mode change (v2.0.1): the way into it first (see portalStart)
-        if (g.portal.on ? portalStep(d) : (!g.jump.on && portalStart(d))) return;
+        // stuck after a mode change (v2.0.1): the way into it first (see portalStart). Not when the dummy found a
+        // way past the spot - that one is tried first.
+        if (g.portal.on ? portalStep(d) : (!g.jump.on && planned == 0 && portalStart(d))) return;
         if (!g.portal.on) {
-            if (backOff(d, kind, e)) return;
+            if (planned == 0 && backOff(d, kind, e)) return;
+            // (stuck for many tries: also when the dummy keeps finding ways the real game does not take)
             if (!g.jump.on && g.sinceBest >= kStuckTries && jumpBack()) return;
         }
-        deferIfNoGain();
+        if (planned == 0) deferIfNoGain();
         pickNext();
     }
 
@@ -2087,12 +2204,24 @@ namespace {
         double msReset = g.resetN > 0 ? g.resetSum / g.resetN : 0.0;
         double msGuide = g.deaths5 > 0 ? g.guideSum5 / g.deaths5 : 0.0;
         float fps = static_cast<float>(g.frames5) / 5.f;
+        // v2.0.9: the dummy's own search - ms and pieces per search, ticks per ms (how fast the dummy plays here)
+        double msPlan = g.plans5 > 0 ? g.planMs5 / g.plans5 : 0.0;
+        double nodesPlan = g.plans5 > 0 ? static_cast<double>(g.planNodes5) / g.plans5 : 0.0;
+        double ticksPerMs = g.planMs5 > 0.0 ? static_cast<double>(g.planTicks5) / g.planMs5 : 0.0;
         g.resetSum = g.guideSum5 = 0.0;
         g.resetN = g.frames5 = g.deaths5 = 0;
-        if (g.phase == Phase::Search)
+        g.planMs5 = 0.0;
+        g.plans5 = g.planNodes5 = 0;
+        g.planTicks5 = 0;
+        if (g.phase == Phase::Search) {
             log::info("[bot] time per try: load {:.1f} ms (the game's level reset {:.1f} ms), dummy {:.1f} ms per "
-                      "death, {:.1f} drawn frames/s, {} switches played in the same try ({} longer plans, {} pieces "
-                      "run again)", msLoad, msReset, msGuide, fps, g.planSplits, g.chains, g.planReruns);
+                      "death, {:.1f} drawn frames/s, {} switches played in the same try ({} pieces run again)",
+                      msLoad, msReset, msGuide, fps, g.planSplits, g.planReruns);
+            log::info("[bot] dummy's own search: {} ways ({} all the way, {} from further back), {} switches in them, "
+                      "{:.1f} ms and {:.0f} pieces per search, {:.0f} dummy ticks per ms, real tries play {:.0f}% of "
+                      "its ways", g.plansMade, g.plansFar, g.plansBack, g.planFlipsN, msPlan, nodesPlan, ticksPerMs,
+                      g.planEma * 100.0);
+        }
         if (g.phase == Phase::Search) {
             log::info("[bot] {} tries ({:.0f}/s, {:.1f} ms per load, {:.1f} ms per checkpoint, {:.0f} ticks per try), "
                       "now {:.0f}% best {:.0f}%, depth {}, {} checkpoints, {} stopped early, {} put aside, {} dead ends, "
@@ -2106,6 +2235,23 @@ namespace {
                       g.pruneK, g.fin.size(), g.pRemoved, g.pRuns, msLoad);
         } else if (g.phase == Phase::Canon) {
             log::info("[bot] moving switches: {} / {} ({} moved, {} tries)", g.canonK, g.fin.size(), g.cMoved, g.cRuns);
+        }
+    }
+
+    // (v2.0.3 / v2.0.9) the players' whole state at the start of tick f: the dummy plays from there (guideCands,
+    // deepPlan). v2.0.9: also on the way to the switch being tried (the dummy can start further back, in the pieces
+    // before it), and player 2's in the dual parts of 2-player levels.
+    void saveRing(PlayLayer* pl, int f, bool dual) {
+        if (f < 0) return;
+        if (!g.ps.empty() && pl->m_player1) {
+            size_t k = static_cast<size_t>(f) % g.ps.size();
+            savePlayer(pl->m_player1, g.ps[k]);
+            g.psTick[k] = f;
+        }
+        if (!g.ps2.empty() && dual && pl->m_player2) {
+            size_t k = static_cast<size_t>(f) % g.ps2.size();
+            savePlayer(pl->m_player2, g.ps2[k]);
+            g.psTick2[k] = f;
         }
     }
 
@@ -2140,14 +2286,9 @@ namespace {
             if (top.rec.size() > i) top.rec.resize(i);
             if (!top.rec.empty()) markEvent(top.rec.back(), r);
             top.rec.push_back(r);
-            // (v2.0.3) player 1's whole state at the start of this tick: the Pathfinder plays from here (guideCands)
-            if (!g.ps.empty() && f >= 0 && pl->m_player1) {
-                size_t k = static_cast<size_t>(f) % g.ps.size();
-                savePlayer(pl->m_player1, g.ps[k]);
-                g.psTick[k] = f;
-            }
+            // (the players' whole state at the start of this tick for the dummy: see saveRing, beforeStep)
             // another try already went on from this very state: the rest would only repeat it
-            if (f > top.start && g.seen.has(key(f, want, want, r))) {
+            if (f > top.start && f > top.noCoverTo && g.seen.has(key(f, want, want, r))) {
                 ++g.covered;
                 endRun(End::Covered, f);
                 return false;
@@ -2276,14 +2417,29 @@ std::string start() {
     g.jumpSerial = g.jumpWins = g.jumpReturns = 0;
     g.cpMsSum = 0.0;
     g.cpMsN = 0;
-    // v2.0.3: player 1's state of the last ticks of every try, for the Pathfinder look-ahead (1-player levels)
+    // v2.0.3: player 1's state of the last ticks of every try, for the Pathfinder look-ahead. v2.0.9: the last 1 s
+    // (the dummy's own search starts up to 0.75 s before a death), and in 2-player levels too - with player 2's
+    // (before: none at all in 2-player levels, the dummy never ran there)
     {
-        size_t n = g.two ? 0 : static_cast<size_t>(std::max(64, g.tps / 2 + 16));
+        size_t n = static_cast<size_t>(std::max(64, g.tps + 16));
         g.ps.assign(n, PState{});
         g.psTick.assign(n, -1);
+        size_t n2 = g.two ? n : 0;
+        g.ps2.assign(n2, PState{});
+        g.psTick2.assign(n2, -1);
     }
     g.guided = g.guidedPass = g.guidedTwo = 0;
-    g.planSplits = g.planReruns = g.chains = 0;
+    g.planSplits = g.planReruns = 0;
+    g.plansMade = g.plansFar = g.plansBack = 0;
+    g.planFlipsN = 0;
+    g.planMs5 = 0.0;
+    g.plans5 = g.planNodes5 = 0;
+    g.planTicks5 = 0;
+    g.planEma = 0.5;
+    g.tryPlanned = g.trySplits0 = 0;
+    g.backTry = false;
+    g.backSpot = 0.f;
+    g.backFails = 0;
     g.guideMsSum = 0.0;
     g.previewT = Clock::now();
     g.restartAfter = false;
@@ -2358,6 +2514,8 @@ void beforeStep(GJBaseGameLayer* l) {
     bool dual = pl->m_gameState.m_isDualMode && pl->m_player2;
     // (v2.0.7) the dummy's second switch: a new piece of the way starts at this tick, in the same try
     if (g.phase == Phase::Search && f >= g.from) planSplit(f);
+    // (v2.0.9) the players' state for the dummy - on the way to the switch too
+    if (g.phase == Phase::Search) saveRing(pl, f, dual);
     // the buttons for this tick (as the way has them)
     while (g.swIdx < g.sw.size() && g.sw[g.swIdx].tick <= f) g.want = applySw(g.want, g.sw[g.swIdx++]);
     uint8_t want = g.want;
@@ -2448,6 +2606,8 @@ void update(PlayLayer* pl) {
             g.from = top.start;
             g.nextCpTick = top.start;
             g.minConv = g.maxTick = INT_MAX;
+            g.tryPlanned = static_cast<int>(top.planFlips.size());     // (v2.0.9: the dummy's way, see planEma)
+            g.trySplits0 = g.planSplits;
             beginRun(pl, pickCpSearch());
         } else if (g.phase == Phase::Canon || g.phase == Phase::Prune) {
             beginRun(pl, pickCpFinal(g.from));

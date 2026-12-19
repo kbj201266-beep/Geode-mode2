@@ -76,10 +76,13 @@ void onStep(GJBaseGameLayer* l) {
         return;
     }
     float tps = c.currentTps();
+    // at most one press and one release per 2 ticks (240 TPS: 120 clicks per second)
     float cps = std::clamp(c.cps, 1.f, tps / 2.f);
-    int period = std::max(2, static_cast<int>(std::lround(tps / cps)));
-    int frame = counter::tickOf(pl);        // real ticks (GD's progress counter goes up 2 per tick)
-    bool want = (frame % period) < period / 2;
+    int frame = std::max(0, counter::tickOf(pl));      // real ticks (GD's progress counter goes up 2 per tick)
+    // v2.0.9: exactly CPS clicks per second, also when a click is not a whole number of ticks (100 CPS at 240
+    // TPS = 2.4 ticks per click: before, it was rounded to 2 ticks = 120 CPS). Each click: held for the first half.
+    double phase = std::fmod(static_cast<double>(frame) * static_cast<double>(cps) / static_cast<double>(tps), 1.0);
+    bool want = phase < 0.5;
     if (want == g_down) return;
     g_down = want;
     l->handleButton(want, 1, true);

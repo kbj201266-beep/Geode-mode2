@@ -954,7 +954,9 @@ namespace {
             addToggle("Show TPS", c.showTps);
             addSection("Autoclicker");
             addToggle("Autoclicker", c.autoclicker);
-            addSlider("Clicks per second", &c.cps, nullptr, 1.f, 60.f, "%.1f");
+            // v2.0.9: up to 100 (before 60) - spam parts; type a number for more (at most TPS / 2)
+            addSlider("Clicks per second", &c.cps, nullptr, 1.f, 100.f, "%.1f", true);
+            addHint("spam up to 100 CPS (type more: at most TPS / 2, 120 at 240 TPS)");
         }
 
         void buildHitbox(Cfg& c) {

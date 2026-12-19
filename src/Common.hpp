@@ -77,10 +77,30 @@ namespace path {
     // Far cheaper than a real try. false = nothing was run (no dummy / no time).
     // flipAt (v2.0.5): after this many ticks the dummy switches the button once more (-1 = never); flip2 / flip3
     // (v2.0.8): a third / fourth switch after that many ticks (each later than the one before, -1 = none)
-    struct ProbeJob { PState const* st = nullptr; bool hold = false; int flipAt = -1; int flip2 = -1; int flip3 = -1; };
+    // p2 (v2.0.9): `st` is player 2's state (2-player levels, dual parts: the dummy plays player 2)
+    struct ProbeJob {
+        PState const* st = nullptr; bool hold = false; int flipAt = -1; int flip2 = -1; int flip3 = -1; bool p2 = false;
+    };
     struct ProbeResult { bool ran = false, dead = false, passed = false; int ticks = 0; float x = 0.f; };
     bool probe(PlayLayer*, std::vector<ProbeJob> const& jobs, float dt, int maxTicks, float goalX,
                std::vector<ProbeResult>& out, double budgetMs);
+    // v2.0.9 - the dummy's own search (Bot.cpp, deepPlan): from each root in turn (a saved state at `tick`, the
+    // button switched there to `hold`) it plays on and searches by itself - up, down and back, a switch on ANY tick
+    // (spam) - depth-first, the latest switch before each death first, states it reached already skipped. It stops
+    // at the first way that gets to goalX (or alive for maxTicks ticks, or into a portal past spotX), else it gives
+    // the way that got furthest. flips: the ticks of the switches after the root's, in order. Far cheaper than real
+    // tries: the real try then plays the whole way at once.
+    struct PlanRoot { PState const* st = nullptr; int tick = 0; bool hold = false; };
+    struct PlanOut {
+        bool reached = false;
+        int root = -1;                 // the root the way starts with (-1 = nothing found)
+        std::vector<int> flips;
+        float x = 0.f;                 // how far it got
+        int nodes = 0;                 // pieces of a way it played
+        long long ticks = 0;           // ticks it played
+    };
+    bool plan(PlayLayer*, std::vector<PlanRoot> const& roots, bool p2, float dt, float spotX, float goalX,
+              int maxTicks, int maxFlips, int window, double budgetMs, PlanOut& out);
     // the green / red preview lines from a saved state (while Pathfinder v2 searches: from the switch it tries next)
     void previewFrom(PlayLayer*, PState const& st, float dt);
 }

@@ -525,10 +525,11 @@ class $modify(KtBaseLayer, GJBaseGameLayer) {
         else GJBaseGameLayer::update(1.f / 60.f);
     }
 
-    // work per drawn frame of a counting burst: as much as possible (~14 drawn frames per second), but the menu
-    // stays smooth while it is open
+    // work per drawn frame of a counting burst: as much as possible, but the menu stays smooth while it is open.
+    // v2.0.3: 120 ms (before 70) - less time goes to drawing frames nobody needs while it counts (~8 drawn frames
+    // per second), the rest goes to the runs
     static std::chrono::milliseconds burstBudget() {
-        return kt::ui::isOpen() ? std::chrono::milliseconds(20) : std::chrono::milliseconds(70);
+        return kt::ui::isOpen() ? std::chrono::milliseconds(20) : std::chrono::milliseconds(120);
     }
     // Pathfinder v2's work per drawn frame: 25 ms (v2.0.1, ~30 drawn frames per second) - but v2.0.2: always room
     // for one whole try. In big levels one load (the level reset) alone takes 50-90 ms; with 25 ms a try was split

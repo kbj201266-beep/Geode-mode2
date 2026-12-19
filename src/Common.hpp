@@ -62,6 +62,8 @@ namespace hitbox {
     void reset();              // clears trail history (on every death / restart)
 }
 
+struct PState;                 // a player's whole physics state (PlayerState.hpp)
+
 namespace path {
     void update(PlayLayer*);   // pathfinder: simulates a dummy player forward
     bool simulating();         // true while the dummy is being stepped
@@ -70,6 +72,15 @@ namespace path {
     void onSimDeath(GameObject* obj);
     void reset();
     void forget();             // the level is already gone: drop the dummy without touching it
+    // Pathfinder v2 (v2.0.3): the dummy plays ahead for the bot - from a saved state of player 1, with the button
+    // held (hold) or let go from then on - until it dies, gets to goalX or has run maxTicks ticks of dt each.
+    // Far cheaper than a real try. false = nothing was run (no dummy / no time).
+    struct ProbeJob { PState const* st = nullptr; bool hold = false; };
+    struct ProbeResult { bool ran = false, dead = false, passed = false; int ticks = 0; float x = 0.f; };
+    bool probe(PlayLayer*, std::vector<ProbeJob> const& jobs, float dt, int maxTicks, float goalX,
+               std::vector<ProbeResult>& out, double budgetMs);
+    // the green / red preview lines from a saved state (while Pathfinder v2 searches: from the switch it tries next)
+    void previewFrom(PlayLayer*, PState const& st, float dt);
 }
 
 namespace noclip {

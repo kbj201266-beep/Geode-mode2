@@ -53,8 +53,13 @@
 //  - Found, v2.0.1: first every click that changes nothing is left out - the way without that press (and its
 //    release) must come back to exactly the same state after it, or reach the end; a click that is needed stays.
 //    So the bot only clicks where it has to.
-//  - Then "hold as early, let go as late as you can" (like the window counter): every press is moved earlier
-//    and every release later (1, 2, 4, 8 ... ticks, then halving) as long as the way stays the same after it
+//  - v2.0.3: while it searches, the Pathfinder is on by itself: before the switches right before a death are
+//    tried for real, its dummy plays them (much cheaper than a real try). Of those that get past the spot, the
+//    one in the MIDDLE of the earliest and the latest is tried first (before: always the latest). The green / red
+//    lines show the dummy from the switch tried next.
+//  - Then every switch goes to the MIDDLE of what works (v2.0.3; before: "hold as early, let go as late as you
+//    can"): how far earlier and how far later it still works is measured (1, 2, 4, 8 ... ticks, then halving),
+//    and it is put in the middle of the two - as long as the way stays the same after it
 //    (the same state a little later, or the end of the level). Then the whole way is played once from the start.
 //  - Speed (v2.0.1): the work per drawn frame is sized for ~30 drawn frames per second (before: 70 ms per frame,
 //    ~14 per second - it looked laggy), and a try's load (the level reset, the slow part in big levels) only
@@ -86,7 +91,7 @@ namespace {
     constexpr size_t kMaxCps = 500;           // checkpoints kept at most (older ones are thinned out)
     constexpr int kValidate = 6;              // ticks after a checkpoint load compared with the recorded run
     constexpr int kTableBits = 22;            // tried states remembered: 4 million (32 MB), then it starts over
-    constexpr float kCanonSeconds = 90.f;     // "press earlier / let go later" stops after this long
+    constexpr float kCanonSeconds = 60.f;     // "every switch to the middle" stops after this long (v2.0.3: 60 s)
     // back-off (flying): "died at the same spot" = within 1.5 blocks (x) and 1/4 s of the death before
     constexpr float kSameSpotX = 45.f;
     constexpr uint32_t kFlyMask = 0x4Bu;      // flagsOf bits of player 1: ship, UFO, wave, swing
@@ -108,6 +113,10 @@ namespace {
     constexpr double kPortalBack = 0.75;      // switches at most this many seconds before the portal
     // leaving out needless clicks (v2.0.1, see nextPrune): stops after this long
     constexpr float kPruneSeconds = 30.f;
+    // the Pathfinder plays ahead (v2.0.3, see guideCands)
+    constexpr size_t kGuideMax = 48;          // switches played by the dummy per death at most
+    constexpr float kGuideAhead = 60.f;       // "gets past the spot": 2 blocks past where the try died
+    constexpr double kGuideMs = 30.0;         // time for that per death at most
 
     enum class Phase { Search, Prune, Canon, Verify };
     enum class End { None, Dead, Covered, Done, Converged, Bad, TooLong };
@@ -296,6 +305,15 @@ namespace {
         int jumpSerial = 0, jumpWins = 0, jumpReturns = 0;
         double cpMsSum = 0.0;                 // how long taking a checkpoint takes (the log shows it)
         int cpMsN = 0;
+        // ---- v2.0.3: the Pathfinder plays ahead (see guideCands) ----
+        std::vector<PState> ps;               // player 1 at the start of each of the last ticks (ring: tick % size)
+        std::vector<int> psTick;
+        int guided = 0, guidedPass = 0;       // deaths looked at with the dummy / with switches that got past
+        double guideMsSum = 0.0;
+        Clock::time_point previewT;           // the preview lines were last worked out then
+        // canon (v2.0.3): every switch goes to the MIDDLE of the ticks it works on - earliest and latest measured
+        int cSide = 0;                        // 0 = how far earlier, 1 = how far later, 2 = the run at the middle
+        int cEarly = 0, cLate = 0, cLoMax = 0, cHiMax = 0;
         // ---- v2.0.1 ----
         // leaving out needless clicks (prune)
         size_t pruneK = 0;
@@ -811,6 +829,85 @@ namespace {
         for (auto const& p : s.later) x = std::max(x, pieceX(p));
         return x;
     }
+
+    // v2.0.3 - the Pathfinder plays ahead. A try died at tick e: before its switches are tried for real (a level
+    // reset each), the dummy (the green / red Pathfinder, Path.cpp) plays the ones of the last 0.5 s - each from
+    // player 1's exact state at that tick, with the button switched from there on. The switches that get past the
+    // spot where the try died make a window from the EARLIEST to the LATEST of them; the one in the MIDDLE is
+    // tried first, then the ones next to it, then those that got furthest, then the rest as before. (Before, the
+    // latest tick always came first - "it does not have to be the last click".) The ship, wave, UFO, swing find
+    // their way much sooner that way. The dummy is only a guess (moving objects stand still for it): every switch
+    // is still played by the real game, nothing is left out. 1-player only (the dummy is one player).
+    void guideCands(PlayLayer* pl, Seg& s, int e) {
+        if (!pl || g.two || g.ps.empty() || s.cands.empty() || s.rec.empty()) return;
+        if (s.rec.back().p[1].ok) return;                 // dual: two players on one button - the dummy is one
+        int lo = std::max(s.start + 1, e - std::max(8, g.tps / 2));
+        std::vector<size_t> idx;                          // places in s.cands that the dummy plays
+        for (size_t i = 0; i < s.cands.size(); ++i) {
+            int c = s.cands[i];
+            if ((c & 1) != 0) continue;                   // (button 2: 2-player levels only)
+            int t = candTick(c);
+            if (t < lo || t > e) continue;
+            size_t k = static_cast<size_t>(t) % g.ps.size();
+            if (g.psTick[k] != t || !g.ps[k].valid) continue;
+            idx.push_back(i);
+        }
+        if (idx.empty()) return;
+        std::sort(idx.begin(), idx.end(), [&](size_t a, size_t b) { return candTick(s.cands[a]) > candTick(s.cands[b]); });
+        if (idx.size() > kGuideMax) idx.resize(kGuideMax);
+        bool hold = (s.btn & 1) == 0;                     // after the switch: held if it was up
+        std::vector<path::ProbeJob> jobs;
+        jobs.reserve(idx.size());
+        for (size_t i : idx) {
+            int t = candTick(s.cands[i]);
+            jobs.push_back({&g.ps[static_cast<size_t>(t) % g.ps.size()], hold});
+        }
+        float goal = deathX(s) + kGuideAhead;
+        int maxTicks = (e - lo) + std::max(16, g.tps / 2);
+        float dt = static_cast<float>(60.0 / std::max(1, g.tps));
+        std::vector<path::ProbeResult> res;
+        auto t0 = Clock::now();
+        bool ran = path::probe(pl, jobs, dt, maxTicks, goal, res, kGuideMs);
+        g.guideMsSum += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        if (!ran || res.size() != idx.size()) return;
+        ++g.guided;
+        // the window of the switches that got past the spot: earliest .. latest, its middle first
+        int first = INT_MAX, last = INT_MIN;
+        for (size_t j = 0; j < idx.size(); ++j) {
+            if (!res[j].ran || !res[j].passed) continue;
+            int t = candTick(s.cands[idx[j]]);
+            first = std::min(first, t);
+            last = std::max(last, t);
+        }
+        struct Item { int c; int group; double key; };
+        std::vector<Item> items;
+        std::vector<char> used(s.cands.size(), 0);
+        double mid = first <= last ? (first + last) * 0.5 : 0.0;
+        for (size_t j = 0; j < idx.size(); ++j) {
+            if (!res[j].ran) continue;
+            int c = s.cands[idx[j]];
+            used[idx[j]] = 1;
+            if (res[j].passed) items.push_back({c, 0, std::fabs(candTick(c) - mid) - res[j].x * 1e-6});
+            else items.push_back({c, 1, -static_cast<double>(res[j].x)});     // got furthest first
+        }
+        std::stable_sort(items.begin(), items.end(), [](Item const& a, Item const& b) {
+            return a.group != b.group ? a.group < b.group : a.key < b.key;
+        });
+        std::vector<int> order;
+        order.reserve(s.cands.size());
+        for (auto const& it : items) order.push_back(it.c);
+        for (size_t i = 0; i < s.cands.size(); ++i)
+            if (!used[i]) order.push_back(s.cands[i]);
+        s.cands = std::move(order);
+        s.next = 0;
+        if (first <= last) ++g.guidedPass;
+        // the green / red lines: the dummy from the switch that is tried next (a few times per second)
+        if (!items.empty() && since(g.previewT) > 0.12f) {
+            g.previewT = Clock::now();
+            int t = candTick(items.front().c);
+            path::previewFrom(pl, g.ps[static_cast<size_t>(t) % g.ps.size()], dt);
+        }
+    }
     // the newest segment is put aside at the one before it, with everything it still has to try (its
     // checkpoints go: a later try from there starts at an earlier one and takes new ones on the way)
     void putAsideTop() {
@@ -1285,6 +1382,8 @@ namespace {
         for (auto& c : g.cps) c.owner = -1;
         log::info("[bot] found a way at {} TPS: {} switches, {} tries, {:.1f}s ({} bad checkpoints, {} stopped early)",
                   g.tps, g.fin.size(), g.runs, since(g.t0), g.badTotal, g.covered);
+        log::info("[bot] Pathfinder look-ahead: {} deaths played ahead by the dummy, {} with switches that got past, "
+                  "{:.1f} ms each", g.guided, g.guidedPass, g.guided > 0 ? g.guideMsSum / g.guided : 0.0);
         std::vector<Seg>().swap(g.path);
         g.seen.release();
         g.portal.on = false;
@@ -1332,6 +1431,7 @@ namespace {
             g.seen.add(key(t, prev, top.btn, top.rec[i]));
         }
         buildCands(top);
+        if (kind == End::Dead) guideCands(g.owner, top, e);      // (v2.0.3: the Pathfinder plays ahead)
         ++g.serial;
         // went back further (v2.0.2): found something better, or back to the spot where it was stuck
         if (g.jump.on && jumpStep()) return;
@@ -1515,8 +1615,19 @@ namespace {
         setupVerify();
     }
 
-    // switch canonK: how far it may move. A press moves earlier (not before the release before it), a release
-    // later (not after the next press) - of the same button (2-player levels: it may pass the other one's)
+    // v2.0.3: one side of switch canonK is measured - side 0 how far earlier it still works, side 1 how far later
+    void beginSide() {
+        g.cDir = g.cSide == 0 ? -1 : 1;
+        g.cMax = g.cSide == 0 ? g.cLoMax : g.cHiMax;
+        g.cGood = 0;
+        g.cBad = g.cMax + 1;
+        g.cStep = 1;
+        g.cGallop = true;
+    }
+    // switch canonK: how far it may move - not before the switch of the same button before it, not after the next
+    // one (2-player levels: it may pass the other button's), at most 0.5 s each way. v2.0.3: both ways are
+    // measured (the earliest and the latest tick it works on), then it goes to the MIDDLE of them. Before, a press
+    // went as early and a release as late as possible - right at the edge of what works.
     void initSwitch() {
         auto const& s = g.fin[g.canonK];
         int prevT = -1, nextT = -1;
@@ -1527,16 +1638,15 @@ namespace {
             }
         int ns = nextSame(g.canonK);
         if (ns >= 0) nextT = g.fin[static_cast<size_t>(ns)].tick;
-        int lim;
-        if (s.held) lim = prevT >= 0 ? prevT + 1 : 1;
-        else lim = nextT >= 0 ? nextT - 1 : g.finEnd;
-        g.cDir = s.held ? -1 : 1;
+        int loLim = prevT >= 0 ? prevT + 1 : 1;
+        int hiLim = nextT >= 0 ? nextT - 1 : g.finEnd;
+        int cap = std::max(1, g.tps / 2);
         g.cOrig = s.tick;
-        g.cMax = std::max(0, s.held ? s.tick - lim : lim - s.tick);
-        g.cGood = 0;
-        g.cBad = g.cMax + 1;
-        g.cStep = 1;
-        g.cGallop = true;
+        g.cLoMax = std::clamp(s.tick - loLim, 0, cap);
+        g.cHiMax = std::clamp(hiLim - s.tick, 0, cap);
+        g.cEarly = g.cLate = 0;
+        g.cSide = 0;
+        beginSide();
         g.good = Buf{};
         g.cInit = true;
     }
@@ -1586,15 +1696,39 @@ namespace {
     void nextCanon() {
         while (true) {
             if (g.canonK >= g.fin.size() || since(g.canonT0) > kCanonSeconds) {
-                if (g.cInit) applySwitch();
+                if (g.cInit) {
+                    if (g.cSide < 2) g.cGood = 0;   // (out of time before its middle was checked: it stays)
+                    applySwitch();
+                }
                 startVerify();
                 return;
             }
             if (!g.cInit) initSwitch();
-            int s = canonNextDist();
-            if (s <= 0) {
+            if (g.cSide >= 2) {                     // the run at the middle is over (canonEnded): take it or not
                 applySwitch();
                 continue;
+            }
+            int s = canonNextDist();
+            if (s <= 0) {
+                // this side is measured: how far earlier / later the switch still works
+                if (g.cSide == 0) {
+                    g.cEarly = g.cGood;
+                    g.cSide = 1;
+                    beginSide();
+                    continue;
+                }
+                g.cLate = g.cGood;
+                // the middle of the window (earliest .. latest), rounded towards where it is now
+                int d = (g.cLate - g.cEarly) / 2;
+                g.cSide = 2;
+                g.cGood = 0;
+                g.good = Buf{};
+                if (d == 0) {
+                    applySwitch();                  // it is in the middle already
+                    continue;
+                }
+                g.cDir = d < 0 ? -1 : 1;
+                s = d < 0 ? -d : d;
             }
             g.cTry = s;
             int c = g.cOrig + g.cDir * s;
@@ -1633,6 +1767,19 @@ namespace {
         }
         ++g.cRuns;
         bool ok = kind == End::Converged || kind == End::Done;
+        if (g.cSide >= 2) {
+            // the run at the middle: it works -> the switch goes there, else it stays where it was
+            g.cGood = 0;
+            if (ok) {
+                g.cGood = g.cTry;
+                g.good = std::move(g.buf);
+                g.good.endReached = kind == End::Done;
+                g.good.conv = kind == End::Done ? e + 1 : e;
+                g.buf = Buf{};
+            }
+            nextCanon();
+            return;
+        }
         if (ok) {
             g.cGood = g.cTry;
             if (g.cGallop) g.cStep = g.cTry * 2;
@@ -1743,6 +1890,12 @@ namespace {
             if (top.rec.size() > i) top.rec.resize(i);
             if (!top.rec.empty()) markEvent(top.rec.back(), r);
             top.rec.push_back(r);
+            // (v2.0.3) player 1's whole state at the start of this tick: the Pathfinder plays from here (guideCands)
+            if (!g.ps.empty() && f >= 0 && pl->m_player1) {
+                size_t k = static_cast<size_t>(f) % g.ps.size();
+                savePlayer(pl->m_player1, g.ps[k]);
+                g.psTick[k] = f;
+            }
             // another try already went on from this very state: the rest would only repeat it
             if (f > top.start && g.seen.has(key(f, want, want, r))) {
                 ++g.covered;
@@ -1864,6 +2017,15 @@ std::string start() {
     g.jumpSerial = g.jumpWins = g.jumpReturns = 0;
     g.cpMsSum = 0.0;
     g.cpMsN = 0;
+    // v2.0.3: player 1's state of the last ticks of every try, for the Pathfinder look-ahead (1-player levels)
+    {
+        size_t n = g.two ? 0 : static_cast<size_t>(std::max(64, g.tps / 2 + 16));
+        g.ps.assign(n, PState{});
+        g.psTick.assign(n, -1);
+    }
+    g.guided = g.guidedPass = 0;
+    g.guideMsSum = 0.0;
+    g.previewT = Clock::now();
     g.restartAfter = false;
     g.needLoad = true;
     g.t0 = g.rateT = g.logT = Clock::now();
@@ -2047,8 +2209,8 @@ void update(PlayLayer* pl) {
     }
 }
 
-// The way being tried, as a line in the level (green = held, blue = not held); the found way in gold while its
-// switches are moved and it is checked. Redrawn a few times per second.
+// The way being tried, as a line in the level (green = held, blue = not held); the found way in red while its
+// switches are moved and it is checked (v2.0.3: red, before gold / orange). Redrawn a few times per second.
 void draw(PlayLayer* pl) {
     if (!pl || pl != g.owner) return;
     if (!g.on) {
@@ -2068,7 +2230,7 @@ void draw(PlayLayer* pl) {
     int step = std::max(1, g.tps / 60);           // one point per 1/60 s of level time
     int lines = 0;
     if (g.phase != Phase::Search) {
-        ccColor4F col{1.f, 0.85f, 0.2f, 0.95f};
+        ccColor4F col{1.f, 0.08f, 0.08f, 1.f};
         CCPoint prev;
         bool have = false;
         int n = static_cast<int>(g.finTrack.size());

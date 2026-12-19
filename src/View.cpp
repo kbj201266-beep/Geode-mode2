@@ -30,10 +30,10 @@ namespace {
                 static_cast<GLubyte>(v & 0xFF)};
     }
     // the color of a window's band; a window in a gap of the band list gets the nearest band's color (before:
-    // white - counted rings like 1.352 showed white when no switched-on band covered them)
+    // white - counted rings like 1.352 showed white when no switched-on band covered them). v2.0.3: with decimals
+    // a gradient inside the band, towards the next band's color (Cfg::windowColor)
     ccColor3B colorFor(int w, double exact = -1.0) {
-        auto& c = Cfg::get();
-        return rgb(c.bandColor(c.colorBandFor(w, static_cast<float>(exact))));
+        return rgb(Cfg::get().windowColor(w, static_cast<float>(exact)));
     }
     // the window in frames (counted at the "Frames counted at" TPS) with the decimals set in Counter Settings;
     // whole frames stay a plain number
@@ -56,15 +56,22 @@ namespace {
     }
     ccColor4F c4(ccColor3B c, float a = 1.f) { return {c.r / 255.f, c.g / 255.f, c.b / 255.f, a}; }
 
-    // thick ring ("donut")
+    // thick ring ("donut"). v2.0.3: a real circle - 64 filled pieces between the inner and the outer edge (before:
+    // 20 short thick lines, the ring looked like a polygon with bumps where the lines met). Each piece is a little
+    // wider than its share so neighbours overlap (no gaps); the colors are opaque, so the overlap does not show.
     void donut(CCDrawNode* n, CCPoint c, float r, float thick, ccColor4F col) {
-        constexpr int seg = 20;
-        CCPoint prev(c.x + r, c.y);
-        for (int i = 1; i <= seg; ++i) {
-            float a = 6.2831853f * i / seg;
-            CCPoint p(c.x + r * std::cos(a), c.y + r * std::sin(a));
-            n->drawSegment(prev, p, thick / 2.f, col);
-            prev = p;
+        constexpr int seg = 64;
+        float ri = std::max(0.f, r - thick / 2.f), ro = r + thick / 2.f;
+        constexpr float kStep = 6.2831853f / seg;
+        constexpr float kOver = kStep * 0.12f;
+        for (int i = 0; i < seg; ++i) {
+            float a0 = kStep * i - kOver, a1 = kStep * (i + 1) + kOver;
+            float c0 = std::cos(a0), s0 = std::sin(a0), c1 = std::cos(a1), s1 = std::sin(a1);
+            CCPoint q[4] = {CCPoint(c.x + ri * c0, c.y + ri * s0), CCPoint(c.x + ro * c0, c.y + ro * s0),
+                            CCPoint(c.x + ro * c1, c.y + ro * s1), CCPoint(c.x + ri * c1, c.y + ri * s1)};
+            // (a hair-thin edge of the same color: the piece is filled exactly to its corners - without an edge
+            // the game's draw node shrinks the fill by half a unit and the pieces would show seams)
+            n->drawPolygon(q, 4, col, 0.05f, col);
         }
     }
 
@@ -471,11 +478,12 @@ namespace {
             g_linesSerial = counter::trialSerial();
             g_lines->clear();
             // only the runs that died are drawn (red). The white lines (runs that survived, the run going on
-            // right now) are not drawn any more.
-            ccColor4F red{1.f, 0.35f, 0.45f, 0.75f};
+            // right now) are not drawn any more. v2.0.3: pure, solid red (before a see-through pink-red that looked
+            // orange on most backgrounds) and a little thicker
+            ccColor4F red{1.f, 0.06f, 0.06f, 1.f};
             for (auto& l : counter::trialLines()) {
                 if (l.ok) continue;
-                for (size_t i = 1; i < l.pts.size(); ++i) g_lines->drawSegment(l.pts[i - 1], l.pts[i], 0.8f, red);
+                for (size_t i = 1; i < l.pts.size(); ++i) g_lines->drawSegment(l.pts[i - 1], l.pts[i], 1.f, red);
             }
         }
 

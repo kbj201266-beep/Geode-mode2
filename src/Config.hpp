@@ -99,6 +99,9 @@ struct Cfg {
         return colorBandOf(toFrames(groupLength(ticks, exactTicks)));
     }
     int bandColor(int band) const { return band >= 0 && band < static_cast<int>(bands.size()) ? bands[band].color : 0xFFFFFF; }
+    // the color of a window's ring / number: its band's color, with decimals a gradient towards the next band
+    // (v2.0.3, see Config.cpp)
+    int windowColor(int ticks, float exactTicks = -1.f) const;
 
     static std::vector<Band> defaultBands();
     void resetBands();

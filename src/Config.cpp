@@ -1,5 +1,6 @@
 #include "Config.hpp"
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 
@@ -153,6 +154,36 @@ int Cfg::colorBandOf(float frames) const {
         }
     }
     return best;
+}
+
+// v2.0.3: the ring color as a gradient. Inside its band a window runs from the band's color (at the band's start)
+// to the next band's color (at its end): 1.000 is the 1-2 color, 1.500 half way to the 2-3 color, 1.999 almost
+// the 2-3 color. Whole frames (no decimals measured), the last band and one-frame bands ("2 - 2") keep the band's
+// own color.
+int Cfg::windowColor(int ticks, float exactTicks) const {
+    int b = colorBandFor(ticks, exactTicks);
+    int col = bandColor(b);
+    if (!(exactTicks > 0.f) || b < 0 || b >= static_cast<int>(bands.size())) return col;
+    auto const& band = bands[static_cast<size_t>(b)];
+    if (!(band.hi > band.lo)) return col;
+    int nb = -1;                                  // the next switched-on band above it
+    for (size_t i = 0; i < bands.size(); ++i) {
+        auto const& x = bands[i];
+        if (!x.on || static_cast<int>(i) == b || !(x.lo > band.lo)) continue;
+        if (nb < 0 || x.lo < bands[static_cast<size_t>(nb)].lo) nb = static_cast<int>(i);
+    }
+    if (nb < 0) return col;
+    float len = toFrames(exactTicks);
+    float t = (len - band.lo) / (band.hi - band.lo);
+    if (!std::isfinite(t)) return col;
+    t = std::clamp(t, 0.f, 1.f);
+    int c2 = bands[static_cast<size_t>(nb)].color;
+    auto ch = [&](int sh) {
+        float a = static_cast<float>((col >> sh) & 0xFF);
+        float z = static_cast<float>((c2 >> sh) & 0xFF);
+        return static_cast<int>(std::lround(a + (z - a) * t)) & 0xFF;
+    };
+    return (ch(16) << 16) | (ch(8) << 8) | ch(0);
 }
 
 std::string* Cfg::multiLabelRef(int n) {

@@ -84,7 +84,9 @@ namespace {
     // tick too (smoother), and keeps more of them, so it stays as long in time as at 240.
     // TPS has no upper limit: at a very high TPS not every tick is stored (at most kTrailStore boxes, spread over
     // the same time), so memory and drawing stay small. Press / release ticks are always stored.
-    constexpr double kTrailStore = 4000.0;
+    // v2.0.3: 24000 (before 4000) - 480 ticks of trail at 6000 TPS are 12000 boxes, every one of them is kept now
+    // (before only every 3rd), so the trail really gets denser the higher the TPS.
+    constexpr double kTrailStore = 24000.0;
     double trailWanted() {
         auto& c = Cfg::get();
         double k = std::max(1.0, static_cast<double>(c.currentTps()) / 240.0);
@@ -598,6 +600,8 @@ namespace {
         // the center line (yellow, white in the wave) gets its points per physics tick (onTick), so it always
         // follows the player
         ccColor4F lineCol = wave ? ccColor4F{1.f, 1.f, 1.f, 1.f} : ccColor4F{1.f, 0.95f, 0.1f, 1.f};
+        // v2.0.3: while the window counter counts, the line is red (not yellow / orange): it shows the test runs
+        if (counter::isCounting()) lineCol = ccColor4F{1.f, 0.06f, 0.06f, 1.f};
         if (g_center1.empty()) pushCenter(g_center1, pl->m_player1);
         drawCenter(n, g_center1, pl->m_player1, lineCol);
         if (pl->m_gameState.m_isDualMode) {
@@ -696,10 +700,19 @@ namespace {
     //    changes - a few chunks per second instead of the whole trail every frame
     //  - chunks outside the screen are not rendered at all
     //  - a box that lies less than kTrailGap from the last drawn box is not drawn (it would not change the
-    //    picture; at a high TPS most ticks lie that close together)
+    //    picture)
+    // v2.0.3: kTrailGap 0.02 (before 0.75). At 240 TPS the player moves about 1.3 units per tick, at 480 about 0.65,
+    // at 6000 about 0.05 - with 0.75 every 2nd box was left out at 480 and almost all of them at 6000, so the trail
+    // looked the same at every TPS. Now only boxes on (nearly) the same spot are left out: 480 TPS shows twice the
+    // boxes of 240, 6000 TPS 25 times as many. Chunks hold more boxes at a high TPS (fewer nodes, see chunkBoxes).
     constexpr size_t kChunkBoxes = 40;
     constexpr int kShades = 8;
-    constexpr float kTrailGap = 0.75f;
+    constexpr float kTrailGap = 0.02f;
+    size_t chunkBoxes() {
+        double k = static_cast<double>(Cfg::get().currentTps()) / 240.0;
+        if (!std::isfinite(k)) k = 1.0;
+        return static_cast<size_t>(std::clamp(static_cast<double>(kChunkBoxes) * k, static_cast<double>(kChunkBoxes), 320.0));
+    }
 
     struct TrailChunk {
         CCDrawNode* outer = nullptr;     // the boxes (red / green / cyan)
@@ -817,7 +830,7 @@ namespace {
                                std::fabs(b.outer.size.height - d.last.outer.size.height) > 0.05f;
                 if (!resized && dx < kTrailGap && dy < kTrailGap) continue;
             }
-            if (d.chunks.empty() || d.chunks.back().boxes.size() >= kChunkBoxes) {
+            if (d.chunks.empty() || d.chunks.back().boxes.size() >= chunkBoxes()) {
                 TrailChunk fresh;
                 fresh.outer = kt::newDrawNode();
                 fresh.inner = kt::newDrawNode();

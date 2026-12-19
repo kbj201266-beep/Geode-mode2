@@ -300,6 +300,196 @@ void forget() {
     reset();
 }
 
+// ---- v2.0.3: the dummy plays ahead for Pathfinder v2 ----
+// While Pathfinder v2 searches, the Pathfinder is on by itself: before the bot tries the switches right before a
+// death for real (a level reset each, 50-90 ms in big levels), the dummy plays each of them - from the player's
+// exact state at that tick, with the button held / let go from there on - in a few microseconds per tick. The bot
+// then tries first the switch in the MIDDLE of those that get past the spot (see Bot.cpp, guideCands), and the
+// green / red lines show the dummy from the switch it tries next. Everything the dummy touches is put back exactly
+// like for the normal preview (see update); objects ahead of the dummy's start are used as new (the real try may
+// have used an orb there already).
+namespace {
+    bool ensureDummy(PlayLayer* pl) {
+        if (!pl || !pl->m_objectLayer) return false;
+        if (g_owner != pl || !g_fake) {
+            reset();
+            g_owner = pl;
+            g_hideLayer = CCLayer::create();
+            g_hideLayer->setVisible(false);
+            pl->m_objectLayer->addChild(g_hideLayer, -1000);
+            g_fake = PlayerObject::create(1, 1, pl, g_hideLayer, false);
+            if (!g_fake) return false;
+            g_fake->retain();
+            g_fake->setVisible(false);
+        }
+        return true;
+    }
+    // objects ahead of x: unused again (the real try may have used them after the state the dummy starts from)
+    void freshFrom(float x) {
+        for (auto& s : g_saved) {
+            if (s.obj->getPositionX() < x) continue;
+            s.obj->m_isActivated = false;
+            if (s.enh) {
+                s.enh->m_activated = false;
+                s.enh->m_activatedByPlayer1 = false;
+                s.enh->m_activatedByPlayer2 = false;
+            }
+        }
+    }
+    // the dummy as player 1 was in `st`, the button held / let go from now on
+    void startFrom(PlayLayer* pl, PState const& st, bool hold) {
+        g_fake->copyAttributes(pl->m_player1);
+        loadPlayer(g_fake, st);
+        g_fake->m_playEffects = false;
+        g_fake->setVisible(false);
+        if (hold) g_fake->pushButton(PlayerButton::Jump);
+        else g_fake->releaseButton(PlayerButton::Jump);
+    }
+}
+
+bool probe(PlayLayer* pl, std::vector<ProbeJob> const& jobs, float dt, int maxTicks, float goalX,
+           std::vector<ProbeResult>& out, double budgetMs) {
+    out.assign(jobs.size(), ProbeResult{});
+    if (!pl || !pl->m_player1 || jobs.empty() || g_sim || !(dt > 0.f) || maxTicks <= 0) return false;
+    if (!ensureDummy(pl)) return false;
+    ensureCache(pl);
+    float lo = 1e30f;
+    for (auto const& j : jobs)
+        if (j.st && j.st->valid) lo = std::min(lo, j.st->pos.x);
+    if (lo > 1e29f) return false;
+    auto t0 = std::chrono::steady_clock::now();
+    // the same things are kept as for the preview (see update), put back after every job
+    auto& gs = pl->m_gameState;
+    auto lastPortal1 = gs.m_lastActivatedPortal1;
+    auto lastPortal2 = gs.m_lastActivatedPortal2;
+    auto activated = gs.m_activatedObjectIDs;
+    auto eventCounts = gs.m_gameEventCounts;
+    auto timeMod = gs.m_timeModRelated;
+    auto timeMod2 = gs.m_timeModRelated2;
+    auto col1 = pl->m_player1CollisionBlock;
+    auto col2 = pl->m_player2CollisionBlock;
+    savePlayer(pl->m_player1, g_keep1);
+    savePlayer(pl->m_player2, g_keep2);
+    auto putBack = [&]() {
+        gs.m_lastActivatedPortal1 = lastPortal1;
+        gs.m_lastActivatedPortal2 = lastPortal2;
+        gs.m_activatedObjectIDs = activated;
+        gs.m_gameEventCounts = eventCounts;
+        gs.m_timeModRelated = timeMod;
+        gs.m_timeModRelated2 = timeMod2;
+        pl->m_player1CollisionBlock = col1;
+        pl->m_player2CollisionBlock = col2;
+        restorePlayer(pl->m_player1, g_keep1);
+        restorePlayer(pl->m_player2, g_keep2);
+    };
+    // (at most 4 blocks per tick: the dummy never gets past goalX + the margin within maxTicks)
+    float reach = std::max(goalX, lo) + 160.f;
+    protect(lo - 150.f, std::min(reach, lo + static_cast<float>(maxTicks) * dt * 12.f + 150.f) + 150.f);
+    bool any = false;
+    for (size_t i = 0; i < jobs.size(); ++i) {
+        auto const& j = jobs[i];
+        if (!j.st || !j.st->valid) continue;
+        double used = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (any && used > budgetMs) break;          // out of time: the rest stay unknown (ran = false)
+        if (any) putBack();
+        any = true;
+        freshFrom(j.st->pos.x + 1.f);
+        auto& r = out[i];
+        g_sim = true;
+        g_simDead = false;
+        {
+            struct SimOff { ~SimOff() { g_sim = false; } } simOff;
+            startFrom(pl, *j.st, j.hold);
+            r.ran = true;
+            r.x = j.st->pos.x;
+            int n = 0;
+            while (n < maxTicks && !g_simDead) {
+                g_fake->update(dt);
+                pl->checkCollisions(g_fake, dt, false);
+                takeSpeed(pl->m_player1, g_keep1);
+                takeSpeed(pl->m_player2, g_keep2);
+                ++n;
+                if (g_simDead) break;
+                float px = g_fake->getPositionX();
+                if (px > r.x) r.x = px;
+                if (hitsEnder()) break;             // a portal that changes the whole level: unknown from here
+                if (px >= goalX) {
+                    r.passed = true;
+                    break;
+                }
+            }
+            r.ticks = n;
+            r.dead = g_simDead;
+            if (!r.dead && n >= maxTicks) r.passed = true;     // alive for the whole look-ahead
+        }
+    }
+    unprotect();
+    putBack();
+    return any;
+}
+
+void previewFrom(PlayLayer* pl, PState const& st, float dt) {
+    if (!pl || !pl->m_player1 || !st.valid || g_sim || !(dt > 0.f)) return;
+    if (!ensureDummy(pl)) return;
+    if (!g_node) {
+        g_node = kt::newDrawNode();
+        pl->m_objectLayer->addChild(g_node, 9998);
+    }
+    if (!g_node->isVisible()) g_node->setVisible(true);
+    ensureCache(pl);
+    // as long as the normal preview (its length is in 60 fps frames: 4 ticks of 240 TPS each)
+    int steps = static_cast<int>(std::max(10, Cfg::get().pathLen) * 4 * (0.25f / dt));
+    steps = std::clamp(steps, 40, 6000);
+    auto& gs = pl->m_gameState;
+    auto lastPortal1 = gs.m_lastActivatedPortal1;
+    auto lastPortal2 = gs.m_lastActivatedPortal2;
+    auto activated = gs.m_activatedObjectIDs;
+    auto eventCounts = gs.m_gameEventCounts;
+    auto timeMod = gs.m_timeModRelated;
+    auto timeMod2 = gs.m_timeModRelated2;
+    auto col1 = pl->m_player1CollisionBlock;
+    auto col2 = pl->m_player2CollisionBlock;
+    savePlayer(pl->m_player1, g_keep1);
+    savePlayer(pl->m_player2, g_keep2);
+    auto putBack = [&]() {
+        gs.m_lastActivatedPortal1 = lastPortal1;
+        gs.m_lastActivatedPortal2 = lastPortal2;
+        gs.m_activatedObjectIDs = activated;
+        gs.m_gameEventCounts = eventCounts;
+        gs.m_timeModRelated = timeMod;
+        gs.m_timeModRelated2 = timeMod2;
+        pl->m_player1CollisionBlock = col1;
+        pl->m_player2CollisionBlock = col2;
+        restorePlayer(pl->m_player1, g_keep1);
+        restorePlayer(pl->m_player2, g_keep2);
+    };
+    float x = st.pos.x;
+    protect(x - 150.f, x + static_cast<float>(steps) * dt * 12.f + 150.f);
+    for (int k = 0; k < 2; ++k) {
+        bool hold = k == 0;
+        auto& pts = hold ? g_hold : g_free;
+        pts.clear();
+        if (k == 1) putBack();
+        freshFrom(x + 1.f);
+        g_sim = true;
+        g_simDead = false;
+        struct SimOff { ~SimOff() { g_sim = false; } } simOff;
+        startFrom(pl, st, hold);
+        pts.push_back(g_fake->getPosition());
+        for (int i = 0; i < steps && !g_simDead; ++i) {
+            g_fake->update(dt);
+            pl->checkCollisions(g_fake, dt, false);
+            takeSpeed(pl->m_player1, g_keep1);
+            takeSpeed(pl->m_player2, g_keep2);
+            pts.push_back(g_fake->getPosition());
+            if (hitsEnder()) break;
+        }
+    }
+    unprotect();
+    putBack();
+    draw();
+}
+
 void update(PlayLayer* pl) {
     auto& c = Cfg::get();
     bool on = c.pathfinder && pl->m_player1 && !pl->m_player1->m_isDead && !pl->m_isPaused && !counter::isCounting() &&
